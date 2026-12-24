@@ -1,0 +1,1262 @@
+namespace claude_agents
+
+priv struct SessionSpec {
+    id: str = ""
+    first_prompt: str = "Hello Claude"
+    summary: str = ""
+    custom_title: str = ""
+    git_branch: str = ""
+    cwd: str = ""
+    sidechain: bool = false
+    meta_only: bool = false
+    modified: i64 = 0
+}
+
+/// Writes a session of three entries and gives its id.
+priv fn a_session(folder: str, spec: SessionSpec, number: u64 = 1) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let first = "{\"type\": \"user\", \"message\": {\"role\": \"user\", \"content\": ${json_str(spec.first_prompt).encode()}}"
+    if !spec.cwd.is_empty() { first.push(", \"cwd\": \"${spec.cwd}\"") }
+    if !spec.git_branch.is_empty() { first.push(", \"gitBranch\": \"${spec.git_branch}\"") }
+    if spec.sidechain { first.push(", \"isSidechain\": true") }
+    if spec.meta_only { first.push(", \"isMeta\": true") }
+    first.push("}")
+    let last = "{\"type\": \"summary\""
+    if !spec.summary.is_empty() { last.push(", \"summary\": \"${spec.summary}\"") }
+    if !spec.custom_title.is_empty() { last.push(", \"customTitle\": \"${spec.custom_title}\"") }
+    if !spec.git_branch.is_empty() { last.push(", \"gitBranch\": \"${spec.git_branch}\"") }
+    last.push("}")
+    let id = if spec.id.is_empty() { uuid_of(number) } else { spec.id.clone() }
+    let file = write_session(folder, id, [first, r#"{"type": "assistant", "message": {"role": "assistant", "content": "Hi there!"}}"#, last])?
+    if spec.modified != 0 { set_modified(file, spec.modified)? }
+    id
+}
+
+priv fn listed(home: Home, directory: Option<str> = .None, limit: Option<u64> = .None, offset: u64 = 0) -> Vec<SessionInfo> needs { std.sys.Fs } {
+    provide { std.sys.Env.Fixed(home_env(home)), Worktrees.Off } { list_sessions(directory, limit, offset, false) }
+}
+
+priv fn listed_with_trees(home: Home, directory: str, trees: Vec<str>) -> Vec<SessionInfo> needs { std.sys.Fs } {
+    provide { std.sys.Env.Fixed(home_env(home)), KnownTrees(trees.clone()) } { list_sessions(.Some(directory.clone())) }
+}
+
+priv fn info_of(home: Home, session_id: str, directory: Option<str> = .None) -> Option<SessionInfo> needs { std.sys.Fs } {
+    provide { std.sys.Env.Fixed(home_env(home)), Worktrees.Off } { session_info(session_id, directory) }
+}
+
+priv fn messages_in(home: Home, session_id: str, directory: Option<str> = .None, limit: Option<u64> = .None, offset: u64 = 0) -> Vec<SessionMessage> needs { std.sys.Fs } {
+    provide { std.sys.Env.Fixed(home_env(home)), Worktrees.Off } { session_messages(session_id, directory, limit, offset) }
+}
+
+priv fn subagents_in(home: Home, session_id: str, directory: Option<str> = .None) -> Vec<str> needs { std.sys.Fs } {
+    provide { std.sys.Env.Fixed(home_env(home)), Worktrees.Off } { list_subagents(session_id, directory) }
+}
+
+priv fn subagent_messages_in(home: Home, session_id: str, agent: str, directory: Option<str> = .None, limit: Option<u64> = .None, offset: u64 = 0) -> Vec<SessionMessage> needs { std.sys.Fs } {
+    provide { std.sys.Env.Fixed(home_env(home)), Worktrees.Off } { subagent_messages(session_id, agent, directory, limit, offset) }
+}
+
+/// What a listing says about a project whose only session has these lines.
+priv fn only_info(lines: Vec<str>, modified: i64 = 0) -> SessionInfo needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.NotFound } {
+    let found: Vec<SessionInfo> = []
+    with_home { home =>
+        let (path, folder) = new_project(home, "proj")?
+        let file = write_session(folder, uuid_of(1), lines)?
+        if modified != 0 { set_modified(file, modified)? }
+        found = listed(home, .Some(path))
+    }?
+    if found.len() != 1 { fail std.NotFound {} }
+    found[0].clone()
+}
+
+priv fn ids_of(messages: Vec<SessionMessage>) -> Vec<str> { [m.uuid.clone() for m in messages] }
+
+priv fn session_ids(sessions: Vec<SessionInfo>) -> Vec<str> { [s.session_id.clone() for s in sessions] }
+
+test "sessions: test_validate_uuid_valid" {
+    assert is_uuid("550e8400-e29b-41d4-a716-446655440000")
+    assert is_uuid("550E8400-E29B-41D4-A716-446655440000")
+}
+
+test "sessions: test_validate_uuid_invalid" { for text in ["not-a-uuid", "", "550e8400-e29b-41d4-a716"] { assert !is_uuid(text) } }
+
+test "sessions: test_sanitize_path_basic" {
+    assert project_key_of("/Users/foo/my-project") == "-Users-foo-my-project"
+    assert project_key_of("plugin:name:server") == "plugin-name-server"
+}
+
+test "sessions: test_sanitize_path_long" {
+    let key = project_key_of("/x".repeat(150))
+    assert key.len() > 200
+    assert key.starts_with("-x-x")
+    assert key[200..key.len()].contains("-")
+}
+
+test "sessions: test_simple_hash_deterministic" {
+    assert path_hash("hello") == path_hash("hello")
+    assert path_hash("hello") != path_hash("world")
+}
+
+test "sessions: test_simple_hash_zero" { assert path_hash("") == "0" }
+
+test "the path hash agrees with the Python SDK" {
+    assert path_hash("hello") == "1n1e4y"
+    assert path_hash("/x".repeat(150)) == "4y6yx2"
+    assert path_hash("/tmp/smörgås") == "qmm2k8"
+}
+
+test "sessions: test_extract_json_string_field_simple" {
+    let text = r#"{"foo":"bar","baz":"qux"}"#
+    assert text_field(text, "foo") == .Some("bar")
+    assert text_field(text, "baz") == .Some("qux")
+    assert text_field(text, "missing").is_none()
+}
+
+test "sessions: test_extract_json_string_field_with_space" { assert text_field(r#"{"foo": "bar"}"#, "foo") == .Some("bar") }
+
+test "sessions: test_extract_json_string_field_escaped" { assert text_field(r#"{"foo":"bar\"baz"}"#, "foo") == .Some("bar\"baz") }
+
+test "sessions: test_extract_last_json_string_field" { assert last_text_field("{\"summary\":\"first\"}\n{\"summary\":\"second\"}\n{\"summary\":\"third\"}", "summary") == .Some("third") }
+
+/// A user entry with this content, and more members before it.
+priv fn user_line(content: str, more: str = "") -> str {
+    "{\"type\": \"user\", $more\"message\": {\"content\": ${if content.starts_with("[") { content.clone() } else { json_str(content).encode() }}}}\n"
+}
+
+test "sessions: test_extract_first_prompt_simple" { assert first_prompt_in(user_line("Hello!")) == .Some("Hello!") }
+
+test "sessions: test_extract_first_prompt_skips_meta" { assert first_prompt_in("${user_line("meta", "\"isMeta\": true, ")}${user_line("real prompt")}") == .Some("real prompt") }
+
+test "sessions: test_extract_first_prompt_skips_tool_result" {
+    assert first_prompt_in("${user_line(r#"[{"type": "tool_result", "content": "x"}]"#)}${user_line("actual prompt")}") == .Some("actual prompt")
+}
+
+test "sessions: test_extract_first_prompt_content_blocks" { assert first_prompt_in(user_line(r#"[{"type": "text", "text": "block prompt"}]"#)) == .Some("block prompt") }
+
+test "sessions: test_extract_first_prompt_truncates" {
+    let prompt = first_prompt_in(user_line("x".repeat(300))) ?? ""
+    assert prompt == "${"x".repeat(200)}…"
+}
+
+test "sessions: test_extract_first_prompt_command_fallback" { assert first_prompt_in(user_line("<command-name>/help</command-name>stuff")) == .Some("/help") }
+
+test "sessions: test_extract_first_prompt_empty" {
+    assert first_prompt_in("").is_none()
+    assert first_prompt_in("{\"type\":\"assistant\"}\n").is_none()
+}
+
+test "sessions: test_empty_projects_dir" { provide { Isolated } { with_home { home => assert listed(home).is_empty() }? } }
+
+/// A home whose configuration folder doesn't exist.
+priv fn missing_home(home: Home) -> Home { Home { folder: "${home.folder}/nonexistent" } }
+
+test "sessions: TestListSessions.test_no_config_dir" { provide { Isolated } { with_home { home => assert listed(missing_home(home)).is_empty() }? } }
+
+test "sessions: test_single_session" {
+    provide { Isolated } {
+        with_home { home =>
+            let (path, folder) = new_project(home, "my-project")?
+            let id = a_session(folder, SessionSpec { first_prompt: "What is 2+2?", git_branch: "main", cwd: path.clone() })?
+            let sessions = listed(home, .Some(path.clone()))
+            assert sessions.len() == 1
+            let s = sessions[0].clone()
+            assert s.session_id == id
+            assert s.first_prompt == .Some("What is 2+2?")
+            assert s.summary == "What is 2+2?"
+            assert s.git_branch == .Some("main")
+            assert s.cwd == .Some(path)
+            assert (s.file_size ?? 0) > 0
+            assert s.last_modified > 0
+            assert s.custom_title.is_none()
+        }?
+    }
+}
+
+/// What a listing says about a project whose only session is like this.
+priv fn info_with(spec: SessionSpec) -> SessionInfo needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let found: Vec<SessionInfo> = []
+    with_home { home =>
+        let (path, folder) = new_project(home, "proj")?
+        let _ = a_session(folder, spec)?
+        found = listed(home, .Some(path))
+    }?
+    assert found.len() == 1
+    found[0].clone()
+}
+
+test "sessions: test_custom_title_wins_summary" {
+    provide { Isolated } {
+        let s = info_with(SessionSpec { first_prompt: "original question", summary: "auto summary", custom_title: "My Custom Title" })?
+        assert s.summary == "My Custom Title"
+        assert s.custom_title == .Some("My Custom Title")
+        assert s.first_prompt == .Some("original question")
+    }
+}
+
+test "sessions: test_summary_wins_first_prompt" {
+    provide { Isolated } {
+        let s = info_with(SessionSpec { first_prompt: "question", summary: "better summary" })?
+        assert s.summary == "better summary"
+        assert s.custom_title.is_none()
+    }
+}
+
+test "sessions: test_multiple_sessions_sorted_by_mtime" {
+    provide { Isolated } {
+        with_home { home =>
+            let (path, folder) = new_project(home, "proj")?
+            let old = a_session(folder, SessionSpec { first_prompt: "old", modified: 1_000 }, 1)?
+            let new = a_session(folder, SessionSpec { first_prompt: "new", modified: 3_000 }, 2)?
+            let mid = a_session(folder, SessionSpec { first_prompt: "mid", modified: 2_000 }, 3)?
+            let sessions = listed(home, .Some(path))
+            assert session_ids(sessions) == [new, mid, old]
+            assert sessions[0].last_modified == 3_000_000
+            assert sessions[1].last_modified == 2_000_000
+            assert sessions[2].last_modified == 1_000_000
+        }?
+    }
+}
+
+test "sessions: test_limit" {
+    provide { Isolated } {
+        with_home { home =>
+            let (path, folder) = new_project(home, "proj")?
+            for i in 0..5 { let _ = a_session(folder, SessionSpec { first_prompt: "prompt $i", modified: 1_000 + i.to_i64() }, i)? }
+            let sessions = listed(home, .Some(path), .Some(2))
+            assert sessions.len() == 2
+            assert sessions[0].last_modified >= sessions[1].last_modified
+        }?
+    }
+}
+
+test "sessions: test_offset_pagination" {
+    provide { Isolated } {
+        with_home { home =>
+            let (path, folder) = new_project(home, "proj")?
+            for i in 0..5 { let _ = a_session(folder, SessionSpec { first_prompt: "prompt $i", modified: 1_000 + i.to_i64() }, i)? }
+            let page1 = listed(home, .Some(path.clone()), .Some(2), 0)
+            let page2 = listed(home, .Some(path.clone()), .Some(2), 2)
+            assert session_ids(page1) == [uuid_of(4), uuid_of(3)]
+            assert session_ids(page2) == [uuid_of(2), uuid_of(1)]
+            assert page1[0].last_modified > page2[0].last_modified
+            assert listed(home, .Some(path), .None, 100).is_empty()
+        }?
+    }
+}
+
+test "sessions: test_filters_sidechain_sessions" {
+    provide { Isolated } {
+        with_home { home =>
+            let (path, folder) = new_project(home, "proj")?
+            let normal = a_session(folder, SessionSpec { first_prompt: "normal" }, 1)?
+            let _ = a_session(folder, SessionSpec { first_prompt: "sidechain", sidechain: true }, 2)?
+            assert session_ids(listed(home, .Some(path))) == [normal]
+        }?
+    }
+}
+
+test "sessions: test_filters_empty_sessions" {
+    provide { Isolated } {
+        with_home { home =>
+            let (path, folder) = new_project(home, "proj")?
+            let _ = a_session(folder, SessionSpec { first_prompt: "ignored meta", meta_only: true }, 1)?
+            let _ = a_session(folder, SessionSpec { first_prompt: "real content" }, 2)?
+            let sessions = listed(home, .Some(path))
+            assert sessions.len() == 1
+            assert sessions[0].first_prompt == .Some("real content")
+        }?
+    }
+}
+
+test "sessions: test_filters_non_uuid_filenames" {
+    provide { Isolated } {
+        with_home { home =>
+            let (path, folder) = new_project(home, "proj")?
+            std.sys.write_text("$folder/not-a-uuid.jsonl", user_line("x"))?
+            let _ = a_session(folder, SessionSpec { first_prompt: "valid session" })?
+            let sessions = listed(home, .Some(path))
+            assert sessions.len() == 1
+            assert sessions[0].first_prompt == .Some("valid session")
+        }?
+    }
+}
+
+test "sessions: test_ignores_non_jsonl_files" {
+    provide { Isolated } {
+        with_home { home =>
+            let (path, folder) = new_project(home, "proj")?
+            std.sys.write_text("$folder/README.md", "not a session")?
+            let _ = a_session(folder, SessionSpec { first_prompt: "session" })?
+            assert listed(home, .Some(path)).len() == 1
+        }?
+    }
+}
+
+test "sessions: test_list_all_sessions" {
+    provide { Isolated } {
+        with_home { home =>
+            let _ = a_session(project_folder(home, "/some/path/one")?, SessionSpec { first_prompt: "from proj1", modified: 1_000 }, 1)?
+            let _ = a_session(project_folder(home, "/some/path/two")?, SessionSpec { first_prompt: "from proj2", modified: 2_000 }, 2)?
+            let sessions = listed(home)
+            assert sessions.len() == 2
+            assert sessions[0].first_prompt == .Some("from proj2")
+            assert sessions[1].first_prompt == .Some("from proj1")
+        }?
+    }
+}
+
+test "sessions: test_list_all_sessions_dedupes" {
+    provide { Isolated } {
+        with_home { home =>
+            let _ = a_session(project_folder(home, "/path/one")?, SessionSpec { first_prompt: "older", modified: 1_000 })?
+            let _ = a_session(project_folder(home, "/path/two")?, SessionSpec { first_prompt: "newer", modified: 2_000 })?
+            let sessions = listed(home)
+            assert sessions.len() == 1
+            assert sessions[0].first_prompt == .Some("newer")
+            assert sessions[0].last_modified == 2_000_000
+        }?
+    }
+}
+
+test "sessions: test_nonexistent_project_dir" {
+    provide { Isolated } {
+        with_home { home =>
+            std.sys.Fs.make_dir_all("${home.folder}/never-used")?
+            assert listed(home, .Some("${home.folder}/never-used")).is_empty()
+        }?
+    }
+}
+
+test "sessions: test_empty_file_filtered" {
+    provide { Isolated } {
+        with_home { home =>
+            let (path, folder) = new_project(home, "proj")?
+            std.sys.write_text("$folder/${uuid_of(1)}.jsonl", "")?
+            assert listed(home, .Some(path)).is_empty()
+        }?
+    }
+}
+
+test "sessions: test_include_worktrees_disabled" {
+    provide { Isolated } {
+        with_home { home =>
+            let (path, folder) = new_project(home, "main-proj")?
+            let other = "${canonical_path(path)}-worktree"
+            let _ = a_session(folder, SessionSpec { first_prompt: "main session" }, 1)?
+            let _ = a_session(project_folder(home, other)?, SessionSpec { first_prompt: "worktree session" }, 2)?
+            provide { std.sys.Env.Fixed(home_env(home)), KnownTrees([canonical_path(path), other]) } {
+                let sessions = list_sessions(.Some(path.clone()), .None, 0, false)
+                assert sessions.len() == 1
+                assert sessions[0].first_prompt == .Some("main session")
+                assert list_sessions(.Some(path)).len() == 2
+            }
+        }?
+    }
+}
+
+test "sessions: test_limit_zero_returns_all" {
+    provide { Isolated } {
+        with_home { home =>
+            let (path, folder) = new_project(home, "proj")?
+            for i in 0..3 { let _ = a_session(folder, SessionSpec { first_prompt: "p$i" }, i)? }
+            assert listed(home, .Some(path), .Some(0)).len() == 3
+        }?
+    }
+}
+
+test "sessions: test_cwd_from_head_fallback_to_project_path" {
+    provide { Isolated } {
+        with_home { home =>
+            let (path, folder) = new_project(home, "proj")?
+            let _ = a_session(folder, SessionSpec { first_prompt: "no cwd field" })?
+            let sessions = listed(home, .Some(path.clone()))
+            assert sessions.len() == 1
+            assert sessions[0].cwd == .Some(canonical_path(path))
+        }?
+    }
+}
+
+test "sessions: test_git_branch_from_tail_preferred" {
+    provide { Isolated } {
+        let s = only_info([r#"{"type": "user", "message": {"content": "hello"}, "gitBranch": "old-branch"}"#, r#"{"type": "summary", "gitBranch": "new-branch"}"#])?
+        assert s.git_branch == .Some("new-branch")
+    }
+}
+
+test "sessions: test_creation_required_fields" {
+    let info = SessionInfo { session_id: "abc", summary: "test", last_modified: 1_000, file_size: .Some(42) }
+    assert info.file_size == .Some(42)
+    assert info.custom_title.is_none() && info.first_prompt.is_none() && info.git_branch.is_none() && info.cwd.is_none()
+}
+
+test "sessions: test_creation_all_fields" {
+    let info = SessionInfo { session_id: "abc", summary: "test", last_modified: 1_000, file_size: .Some(42), custom_title: .Some("title"), first_prompt: .Some("prompt"), git_branch: .Some("main"), cwd: .Some("/foo") }
+    assert info.custom_title == .Some("title")
+    assert info.first_prompt == .Some("prompt")
+    assert info.git_branch == .Some("main")
+    assert info.cwd == .Some("/foo")
+}
+
+/// Runs a check on what `session_messages` gives for a project whose only session has these lines.
+priv fn messages_from(lines: Vec<str>, limit: Option<u64> = .None, offset: u64 = 0) -> Vec<SessionMessage> needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let found: Vec<SessionMessage> = []
+    with_home { home =>
+        let (path, folder) = new_project(home, "proj")?
+        let _ = write_session(folder, uuid_of(1), lines)?
+        found = messages_in(home, uuid_of(1), .Some(path), limit, offset)
+    }?
+    found
+}
+
+test "sessions: TestGetSessionMessages.test_invalid_session_id" {
+    provide { Isolated } {
+        with_home { home =>
+            assert messages_in(home, "not-a-uuid").is_empty()
+            assert messages_in(home, "").is_empty()
+        }?
+    }
+}
+
+test "sessions: TestGetSessionMessages.test_nonexistent_session" { provide { Isolated } { with_home { home => assert messages_in(home, uuid_of(1)).is_empty() }? } }
+
+test "sessions: TestGetSessionMessages.test_no_config_dir" { provide { Isolated } { with_home { home => assert messages_in(missing_home(home), uuid_of(1)).is_empty() }? } }
+
+test "sessions: TestGetSessionMessages.test_simple_chain" {
+    let s = uuid_of(1)
+    provide { Isolated } {
+        let messages = messages_from([
+            entry_line("user", "u1", "", s, "hello", ""), entry_line("assistant", "a1", "u1", s, "hi!", ""),
+            entry_line("user", "u2", "a1", s, "thanks", ""), entry_line("assistant", "a2", "u2", s, "welcome", ""),
+        ])?
+        assert ids_of(messages) == ["u1", "a1", "u2", "a2"]
+        let kinds: Vec<SessionMessage.Kind> = [m.kind for m in messages]
+        assert kinds == [.User, .Assistant, .User, .Assistant]
+        assert messages[0].session_id == s
+        assert same_json(messages[0].message, r#"{"role":"user","content":"hello"}"#)?
+        assert messages[0].parent_tool_use_id.is_none()
+        assert same_json(messages[1].message, r#"{"role":"assistant","content":"hi!"}"#)?
+    }
+}
+
+test "sessions: test_filters_meta_messages" {
+    provide { Isolated } {
+        let messages = messages_from([entry_line("user", "u1", "", "s", "hello", ""), entry_line("user", "meta", "u1", "s", "meta", "\"isMeta\": true"), entry_line("assistant", "a1", "meta", "s", "hi", "")])?
+        assert ids_of(messages) == ["u1", "a1"]
+    }
+}
+
+test "sessions: test_filters_non_user_assistant_from_chain" {
+    provide { Isolated } {
+        let messages = messages_from([entry_line("user", "u1", "", "s", "hello", ""), entry_line("progress", "p", "u1", "s", "", ""), entry_line("assistant", "a1", "p", "s", "hi", "")])?
+        assert ids_of(messages) == ["u1", "a1"]
+    }
+}
+
+test "sessions: test_keeps_compact_summary" {
+    provide { Isolated } {
+        let messages = messages_from([entry_line("user", "u1", "", "s", "compact summary", "\"isCompactSummary\": true"), entry_line("assistant", "a1", "u1", "s", "hi", "")])?
+        assert ids_of(messages) == ["u1", "a1"]
+    }
+}
+
+/// Six messages in a row, `m0` to `m5`.
+priv fn six_messages() -> Vec<str> { [entry_line(if i % 2 == 0 { "user" } else { "assistant" }, "m$i", if i > 0 { "m${i - 1}" } else { "" }, "s", "text $i", "") for i in 0..6] }
+
+test "sessions: TestGetSessionMessages.test_limit_and_offset" {
+    provide { Isolated } {
+        assert messages_from(six_messages())?.len() == 6
+        assert ids_of(messages_from(six_messages(), .Some(2))?) == ["m0", "m1"]
+        assert ids_of(messages_from(six_messages(), .Some(2), 2)?) == ["m2", "m3"]
+        assert ids_of(messages_from(six_messages(), .None, 4)?) == ["m4", "m5"]
+        assert messages_from(six_messages(), .Some(0))?.len() == 6
+        assert messages_from(six_messages(), .None, 100)?.is_empty()
+    }
+}
+
+test "sessions: test_picks_main_chain_over_sidechain" {
+    provide { Isolated } {
+        let messages = messages_from([entry_line("user", "root", "", "s", "root", ""), entry_line("assistant", "main", "root", "s", "main", ""), entry_line("assistant", "side", "root", "s", "side", "\"isSidechain\": true")])?
+        assert ids_of(messages) == ["root", "main"]
+    }
+}
+
+test "sessions: test_picks_latest_leaf_by_file_position" {
+    provide { Isolated } {
+        let messages = messages_from([entry_line("user", "root", "", "s", "root", ""), entry_line("assistant", "old", "root", "s", "old", ""), entry_line("assistant", "new", "root", "s", "new", "")])?
+        assert ids_of(messages) == ["root", "new"]
+    }
+}
+
+test "sessions: test_terminal_non_message_walked_back" {
+    provide { Isolated } {
+        let messages = messages_from([entry_line("user", "u1", "", "s", "hi", ""), entry_line("assistant", "a1", "u1", "s", "hello", ""), entry_line("progress", "p", "a1", "s", "", "")])?
+        assert ids_of(messages) == ["u1", "a1"]
+    }
+}
+
+test "sessions: test_corrupt_lines_skipped" {
+    provide { Isolated } {
+        assert messages_from([entry_line("user", "u1", "", "s", "hi", ""), "not valid json {{{", "", entry_line("assistant", "a1", "u1", "s", "hello", "")])?.len() == 2
+    }
+}
+
+test "sessions: test_search_all_projects_when_no_dir" {
+    provide { Isolated } {
+        with_home { home =>
+            let _ = project_folder(home, "/path/one")?
+            let _ = write_session(project_folder(home, "/path/two")?, uuid_of(1), [entry_line("user", "u1", "", "s", "hi", ""), entry_line("assistant", "a1", "u1", "s", "hello", "")])?
+            assert ids_of(messages_in(home, uuid_of(1))) == ["u1", "a1"]
+        }?
+    }
+}
+
+test "sessions: test_cycle_detection" { provide { Isolated } { assert messages_from([entry_line("user", "u1", "a1", "s", "hi", ""), entry_line("assistant", "a1", "u1", "s", "hello", "")])?.is_empty() } }
+
+test "sessions: test_empty_transcript_file" {
+    provide { Isolated } {
+        with_home { home =>
+            let (path, folder) = new_project(home, "proj")?
+            std.sys.write_text("$folder/${uuid_of(1)}.jsonl", "")?
+            assert messages_in(home, uuid_of(1), .Some(path)).is_empty()
+        }?
+    }
+}
+
+test "sessions: test_ignores_non_transcript_types" {
+    provide { Isolated } {
+        assert messages_from([entry_line("user", "u1", "", "s", "hi", ""), r#"{"type": "summary", "summary": "A nice chat"}"#, entry_line("assistant", "a1", "u1", "s", "hello", "")])?.len() == 2
+    }
+}
+
+/// One response that calls `count` tools at once, and their results in the order they came.
+priv fn parallel_calls(count: u64) -> Vec<str> {
+    [entry_line("assistant", "call-$i", if i == 0 { "prompt" } else { "call-${i - 1}" }, "s", "", "\"message\": {\"id\": \"msg_parallel\", \"role\": \"assistant\", \"content\": [{\"type\": \"tool_use\", \"id\": \"toolu_$i\", \"name\": \"Read\", \"input\": {}}]}, \"timestamp\": \"2026-01-01T00:00:01.00${i}Z\"") for i in 0..count]
+}
+
+priv fn parallel_results(order: Vec<u64>) -> Vec<str> {
+    let out: Vec<str> = []
+    for place in 0..order.len() {
+        let i = order[place]
+        out.push(entry_line("user", "result-$i", "call-$i", "s", "[{\"type\": \"tool_result\", \"tool_use_id\": \"toolu_$i\", \"content\": \"ok\"}]", "\"sourceToolAssistantUUID\": \"call-$i\", \"timestamp\": \"2026-01-01T00:00:02.00${place}Z\""))
+    }
+    out
+}
+
+priv fn all_lines(parts: Vec<Vec<str>>) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in parts { out.append_cloned(part) }
+    out
+}
+
+priv fn prompt_line() -> str { entry_line("user", "prompt", "", "s", "read them", "") }
+
+priv fn answer_line(parent: str) -> str { entry_line("assistant", "answer", parent, "s", "done", "") }
+
+/// The ids in the blocks of one kind, over all messages.
+priv fn blocks_in(messages: Vec<SessionMessage>, kind: str, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in messages { for b in json_items(dig(m.message, "content")) { if json_str_field(b, "type") == .Some(kind.clone()) { out.push(json_str_field(b, key) ?? "") } } }
+    out
+}
+
+test "sessions: test_parallel_tool_calls_keep_every_call_and_result" {
+    provide { Isolated } {
+        let orders: Vec<Vec<u64>> = [[0, 1, 2], [2, 1, 0], [1, 2, 0], [0, 2, 1]]
+        for order in orders {
+            let messages = messages_from(all_lines([[prompt_line()], parallel_calls(3), parallel_results(order), [answer_line("result-${order[2]}")]]))?
+            assert blocks_in(messages, "tool_use", "id") == ["toolu_0", "toolu_1", "toolu_2"]
+            let results = blocks_in(messages, "tool_result", "tool_use_id")
+            results.sort()
+            assert results == ["toolu_0", "toolu_1", "toolu_2"]
+            assert messages.len() == 8
+            assert messages[0].uuid == "prompt"
+            let kinds: Vec<SessionMessage.Kind> = [m.kind for m in messages.slice(1, 7)]
+            assert kinds == [.Assistant, .Assistant, .Assistant, .User, .User, .User]
+            assert messages[7].uuid == "answer"
+        }
+    }
+}
+
+test "sessions: test_parallel_tool_calls_as_last_turn" {
+    provide { Isolated } {
+        assert ids_of(messages_from(all_lines([[prompt_line()], parallel_calls(2), parallel_results([1, 0])]))?) == ["prompt", "call-0", "call-1", "result-1", "result-0"]
+    }
+}
+
+test "sessions: test_parallel_tool_calls_limit_offset" {
+    provide { Isolated } {
+        let lines = all_lines([[prompt_line()], parallel_calls(3), parallel_results([0, 1, 2]), [answer_line("result-2")]])
+        assert ids_of(messages_from(lines, .Some(3), 4)?) == ["result-0", "result-1", "result-2"]
+    }
+}
+
+/// The ids in the conversation these lines hold.
+priv fn conversation_in(lines: Vec<str>) -> Vec<str> {
+    let t = transcript_of(objects_in(std.text.join(lines, "\n")))
+    [t.ids[at].clone() for at in Transcript.conversation(t)]
+}
+
+test "sessions: test_empty_input" { assert conversation_in([]).is_empty() }
+
+test "sessions: test_single_entry" { assert conversation_in([r#"{"type":"user","uuid":"a","parentUuid":null}"#]) == ["a"] }
+
+test "sessions: test_linear_chain" {
+    assert conversation_in([r#"{"type":"user","uuid":"a","parentUuid":null}"#, r#"{"type":"assistant","uuid":"b","parentUuid":"a"}"#, r#"{"type":"user","uuid":"c","parentUuid":"b"}"#]) == ["a", "b", "c"]
+}
+
+test "sessions: test_only_progress_entries_returns_empty" {
+    assert conversation_in([r#"{"type":"progress","uuid":"a","parentUuid":null}"#, r#"{"type":"progress","uuid":"b","parentUuid":"a"}"#]).is_empty()
+}
+
+test "sessions: test_recovers_sibling_calls_dropped_by_the_walk" {
+    let ids = conversation_in(all_lines([[prompt_line()], parallel_calls(3), parallel_results([1, 2, 0]), [answer_line("result-0")]]))
+    assert ids == ["prompt", "call-0", "call-1", "call-2", "result-1", "result-2", "result-0", "answer"]
+}
+
+test "sessions: test_recovered_results_are_in_completion_order" {
+    let ids = conversation_in(all_lines([[prompt_line()], parallel_calls(3), parallel_results([1, 0, 2]), [answer_line("result-2")]]))
+    assert ids == ["prompt", "call-0", "call-1", "call-2", "result-1", "result-0", "result-2", "answer"]
+}
+
+test "sessions: test_recovered_calls_are_in_timestamp_order" {
+    let calls = parallel_calls(3)
+    let ids = conversation_in(all_lines([[prompt_line(), calls[0].clone(), calls[2].clone(), calls[1].clone()], parallel_results([1, 2, 0]), [answer_line("result-0")]]))
+    assert ids.slice(1, 4) == ["call-0", "call-1", "call-2"]
+}
+
+test "sessions: test_sequential_tool_calls_are_unchanged" {
+    assert conversation_in([
+        r#"{"type":"user","uuid":"prompt","parentUuid":null}"#,
+        r#"{"type":"assistant","uuid":"call-0","parentUuid":"prompt","message":{"id":"msg_1","content":[{"type":"tool_use","id":"toolu_0"}]}}"#,
+        r#"{"type":"user","uuid":"result-0","parentUuid":"call-0","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_0"}]}}"#,
+        r#"{"type":"assistant","uuid":"call-1","parentUuid":"result-0","message":{"id":"msg_1","content":[{"type":"tool_use","id":"toolu_1"}]}}"#,
+        r#"{"type":"user","uuid":"result-1","parentUuid":"call-1","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_1"}]}}"#,
+    ]) == ["prompt", "call-0", "result-0", "call-1", "result-1"]
+}
+
+test "sessions: test_abandoned_branch_is_not_recovered" {
+    let old = r#"{"type":"assistant","uuid":"old-call","parentUuid":"prompt","message":{"id":"msg_abandoned","content":[{"type":"tool_use","id":"toolu_old"}]}}"#
+    let old_result = r#"{"type":"user","uuid":"old-result","parentUuid":"old-call","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_old"}]}}"#
+    assert conversation_in(all_lines([[prompt_line(), old, old_result], parallel_calls(2), parallel_results([0, 1])])) == ["prompt", "call-0", "call-1", "result-0", "result-1"]
+}
+
+/// The result line `at`, attached elsewhere and without the call it came from.
+priv fn moved_result(at: u64, parent: str, more: str) -> str {
+    parallel_results([0, 1])[at]
+        .replace("\"parentUuid\": \"call-$at\"", "\"parentUuid\": \"$parent\"")
+        .replace("\"sourceToolAssistantUUID\": \"call-$at\"", "\"moved\": true$more")
+}
+
+test "sessions: test_recovers_result_whose_parent_is_outside_the_turn" {
+    let ids = conversation_in(all_lines([[prompt_line()], parallel_calls(2), [moved_result(0, "missing", ""), parallel_results([0, 1])[1].clone(), answer_line("result-1")]]))
+    assert ids == ["prompt", "call-0", "call-1", "result-0", "result-1", "answer"]
+}
+
+test "sessions: test_does_not_duplicate_an_answered_call" {
+    let copy = moved_result(1, "elsewhere", "").replace("\"uuid\": \"result-1\"", "\"uuid\": \"result-1-copy\"")
+    let ids = conversation_in(all_lines([[prompt_line()], parallel_calls(2), parallel_results([0, 1]), [copy, answer_line("result-1")]]))
+    assert ids == ["prompt", "call-0", "call-1", "result-0", "result-1", "answer"]
+}
+
+test "sessions: test_does_not_pull_in_another_agents_result" {
+    let foreign = moved_result(0, "sidechain-call", ", \"isSidechain\": true, \"agentId\": \"agent-1\"")
+    let ids = conversation_in(all_lines([[prompt_line()], parallel_calls(2), [foreign, parallel_results([0, 1])[1].clone(), answer_line("result-1")]]))
+    assert ids == ["prompt", "call-0", "call-1", "result-1", "answer"]
+}
+
+test "sessions: test_recovery_tolerates_malformed_entries" {
+    let results = parallel_results([0, 1])
+    let ids = conversation_in(all_lines([[prompt_line()], parallel_calls(2), [
+        results[0].replace("\"timestamp\": \"2026-01-01T00:00:02.000Z\"", "\"timestamp\": 12345"),
+        results[1].clone(),
+        r#"{"type":"assistant","uuid":"no-message","parentUuid":"result-1"}"#,
+        r#"{"type":"assistant","uuid":"odd","parentUuid":"no-message","message":{"id":7,"content":["text",null,{"type":"tool_use"}]}}"#,
+        r#"{"type":"user","uuid":"odd-result","parentUuid":"odd","message":{"content":[{"type":"tool_result","tool_use_id":3}]}}"#,
+    ]]))
+    assert ids == ["prompt", "call-0", "call-1", "result-0", "result-1", "no-message", "odd", "odd-result"]
+}
+
+test "sessions: test_creation" {
+    let m = SessionMessage { kind: .User, uuid: "abc", session_id: "sess", message: value(r#"{"role":"user","content":"hi"}"#)? }
+    assert m.parent_tool_use_id.is_none()
+    assert m.parent_agent_id.is_none()
+}
+
+test "sessions: test_parent_ids" {
+    let m = SessionMessage { kind: .Assistant, uuid: "abc", session_id: "sess", message: .Null, parent_tool_use_id: .Some("toolu_1"), parent_agent_id: .Some("agent-1") }
+    assert m.parent_tool_use_id == .Some("toolu_1")
+    assert m.parent_agent_id == .Some("agent-1")
+}
+
+priv fn tag_line(tag: str) -> str { "{\"type\":\"tag\",\"tag\":\"$tag\",\"sessionId\":\"s\"}" }
+
+priv const HELLO: str = r#"{"type": "user", "message": {"content": "hello"}}"#
+
+test "sessions: test_tag_extracted_from_tail" { provide { Isolated } { assert only_info([HELLO.clone(), tag_line("my-tag")])?.tag == .Some("my-tag") } }
+
+test "sessions: test_tag_last_wins" { provide { Isolated } { assert only_info([HELLO.clone(), tag_line("first-tag"), tag_line("second-tag")])?.tag == .Some("second-tag") } }
+
+test "sessions: test_tag_empty_string_is_none" { provide { Isolated } { assert only_info([HELLO.clone(), tag_line("old-tag"), tag_line("")])?.tag.is_none() } }
+
+test "sessions: test_tag_absent" { provide { Isolated } { assert info_with(SessionSpec { first_prompt: "hello" })?.tag.is_none() } }
+
+test "sessions: test_tag_ignores_tool_use_inputs" {
+    provide { Isolated } {
+        let call = r#"{"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "mcp__docker__build", "input": {"tag": "myapp:v2", "context": "."}}]}}"#
+        assert only_info([r#"{"type": "user", "message": {"content": "tag this v1.0"}}"#, tag_line("real-tag"), call])?.tag == .Some("real-tag")
+    }
+}
+
+test "sessions: test_tag_none_when_only_tool_use_tag" {
+    provide { Isolated } {
+        assert only_info([r#"{"type": "user", "message": {"content": "build docker"}}"#, r#"{"type": "assistant", "message": {"content": [{"type": "tool_use", "input": {"tag": "prod"}}]}}"#])?.tag.is_none()
+    }
+}
+
+/// What the ends of a file with these lines say about its session.
+priv fn info_from_file(lines: Vec<str>, project_path: Option<str>) -> Option<SessionInfo> needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let info: Option<SessionInfo> = .None
+    with_folder { folder =>
+        let file = write_session(folder, uuid_of(1), lines)?
+        if read_ends(file) is .Some(ends) { info = session_info_from(uuid_of(1), ends, project_path) }
+    }?
+    info
+}
+
+test "sessions: test_parse_session_info_from_lite_helper" {
+    provide { Isolated } {
+        let info = info_from_file([r#"{"type": "user", "message": {"content": "test prompt"}, "cwd": "/workspace"}"#, tag_line("experiment")], .Some("/fallback"))?
+        assert info is .Some(_)
+        if info is .Some(i) {
+            assert i.session_id == uuid_of(1)
+            assert i.summary == "test prompt"
+            assert i.tag == .Some("experiment")
+            assert i.cwd == .Some("/workspace")
+        }
+    }
+}
+
+priv fn hello_at(timestamp: str) -> str { "{\"type\": \"user\", \"message\": {\"content\": \"hello\"}, \"timestamp\": \"$timestamp\"}" }
+
+test "sessions: test_created_at_from_iso_timestamp" {
+    provide { Isolated } { assert only_info([hello_at("2026-01-15T10:30:00.000Z"), r#"{"type": "assistant", "message": {"content": "hi"}, "timestamp": "2026-01-15T10:35:00.000Z"}"#])?.created_at == .Some(1_768_473_000_000) }
+}
+
+test "sessions: test_created_at_leq_last_modified" {
+    provide { Isolated } {
+        let info = only_info([hello_at("2026-01-01T00:00:00.000Z")], 1_769_904_000)?
+        assert info.created_at.is_some()
+        assert (info.created_at ?? std.i64.MAX) <= info.last_modified
+    }
+}
+
+test "sessions: test_created_at_when_first_line_lacks_timestamp" {
+    provide { Isolated } { assert only_info([r#"{"type": "permission-mode", "permissionMode": "acceptEdits"}"#, hello_at("2026-01-15T10:30:00.000Z")])?.created_at == .Some(1_768_473_000_000) }
+}
+
+test "sessions: test_created_at_none_when_missing" { provide { Isolated } { assert info_with(SessionSpec { first_prompt: "no timestamp" })?.created_at.is_none() } }
+
+test "sessions: test_created_at_none_on_invalid_format" {
+    provide { Isolated } {
+        let info = info_from_file([hello_at("not-a-valid-iso-date")], .None)?
+        assert info is .Some(_)
+        if info is .Some(i) { assert i.created_at.is_none() }
+    }
+}
+
+test "sessions: test_created_at_without_z_suffix" {
+    provide { Isolated } {
+        let info = info_from_file([hello_at("2026-01-15T10:30:00+00:00")], .None)?
+        assert info is .Some(_)
+        if info is .Some(i) { assert i.created_at == .Some(1_768_473_000_000) }
+    }
+}
+
+test "sessions: test_sdksessioninfo_created_at_default" { assert SessionInfo { session_id: "abc", summary: "test", last_modified: 1_000, file_size: .Some(42) }.created_at.is_none() }
+
+test "sessions: TestGetSessionInfo.test_invalid_session_id" {
+    provide { Isolated } {
+        with_home { home =>
+            assert info_of(home, "not-a-uuid").is_none()
+            assert info_of(home, "").is_none()
+        }?
+    }
+}
+
+test "sessions: TestGetSessionInfo.test_nonexistent_session" { provide { Isolated } { with_home { home => assert info_of(home, uuid_of(1)).is_none() }? } }
+
+test "sessions: TestGetSessionInfo.test_no_config_dir" { provide { Isolated } { with_home { home => assert info_of(missing_home(home), uuid_of(1)).is_none() }? } }
+
+test "sessions: test_found_with_directory" {
+    provide { Isolated } {
+        with_home { home =>
+            let (path, folder) = new_project(home, "proj")?
+            let id = a_session(folder, SessionSpec { first_prompt: "hello", git_branch: "main" })?
+            let found = info_of(home, id, .Some(path))
+            assert found is .Some(_)
+            if found is .Some(info) {
+                assert info.session_id == id
+                assert info.summary == "hello"
+                assert info.git_branch == .Some("main")
+            }
+        }?
+    }
+}
+
+test "sessions: test_found_without_directory" {
+    provide { Isolated } {
+        with_home { home =>
+            let id = a_session(project_folder(home, "/some/project")?, SessionSpec { first_prompt: "search all" })?
+            let found = info_of(home, id)
+            assert found is .Some(_)
+            if found is .Some(info) {
+                assert info.session_id == id
+                assert info.summary == "search all"
+            }
+        }?
+    }
+}
+
+test "sessions: test_returns_none_for_sidechain" {
+    provide { Isolated } {
+        with_home { home =>
+            let (path, folder) = new_project(home, "proj")?
+            let id = a_session(folder, SessionSpec { first_prompt: "sidechain", sidechain: true })?
+            assert info_of(home, id, .Some(path)).is_none()
+        }?
+    }
+}
+
+test "sessions: test_directory_not_containing_session" {
+    provide { Isolated } {
+        with_home { home =>
+            let (_, folder_a) = new_project(home, "proj-a")?
+            let (path_b, _) = new_project(home, "proj-b")?
+            let id = a_session(folder_a, SessionSpec { first_prompt: "in A only" })?
+            assert info_of(home, id, .Some(path_b)).is_none()
+            assert info_of(home, id).is_some()
+        }?
+    }
+}
+
+test "sessions: test_includes_tag" {
+    provide { Isolated } {
+        with_home { home =>
+            let (path, folder) = new_project(home, "proj")?
+            let _ = write_session(folder, uuid_of(1), [HELLO.clone(), tag_line("urgent")])?
+            let found = info_of(home, uuid_of(1), .Some(path))
+            assert found is .Some(_)
+            if found is .Some(info) { assert info.tag == .Some("urgent") }
+        }?
+    }
+}
+
+test "sessions: test_sdksessioninfo_new_fields_defaults" { assert SessionInfo { session_id: "abc", summary: "test", last_modified: 1_000, file_size: .Some(42) }.tag.is_none() }
+
+/// A project whose session has these subagents: its path, and the folder of the subagents.
+priv fn with_subagents(home: Home, agents: Vec<str>) -> (str, str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (path, folder) = new_project(home, "proj")?
+    let id = a_session(folder, SessionSpec {})?
+    let subagents = "$folder/$id/subagents"
+    std.sys.Fs.make_dir_all(subagents)?
+    for agent in agents { std.sys.write_text("$subagents/agent-$agent.jsonl", "{\"type\": \"user\", \"uuid\": \"u\", \"parentUuid\": null}\n")? }
+    (path, subagents)
+}
+
+test "sessions: TestListSubagents.test_invalid_session_id" {
+    provide { Isolated } {
+        with_home { home =>
+            assert subagents_in(home, "not-a-uuid").is_empty()
+            assert subagents_in(home, "").is_empty()
+        }?
+    }
+}
+
+test "sessions: TestListSubagents.test_nonexistent_session" { provide { Isolated } { with_home { home => assert subagents_in(home, uuid_of(1)).is_empty() }? } }
+
+test "sessions: test_session_exists_no_subagents_dir" {
+    provide { Isolated } {
+        with_home { home =>
+            let (path, folder) = new_project(home, "proj")?
+            assert subagents_in(home, a_session(folder, SessionSpec {})?, .Some(path)).is_empty()
+        }?
+    }
+}
+
+test "sessions: test_empty_subagents_dir" {
+    provide { Isolated } {
+        with_home { home =>
+            let (path, _) = with_subagents(home, [])?
+            assert subagents_in(home, uuid_of(1), .Some(path)).is_empty()
+        }?
+    }
+}
+
+test "sessions: test_happy_path" {
+    provide { Isolated } {
+        with_home { home =>
+            let (path, _) = with_subagents(home, ["abc123", "def456"])?
+            assert subagents_in(home, uuid_of(1), .Some(path)) == ["abc123", "def456"]
+        }?
+    }
+}
+
+test "sessions: test_ignores_non_agent_files" {
+    provide { Isolated } {
+        with_home { home =>
+            let (path, subagents) = with_subagents(home, ["keep"])?
+            std.sys.write_text("$subagents/agent-keep.meta.json", "{}")?
+            std.sys.write_text("$subagents/other.jsonl", "{}\n")?
+            std.sys.write_text("$subagents/agent-noext", "{}")?
+            assert subagents_in(home, uuid_of(1), .Some(path)) == ["keep"]
+        }?
+    }
+}
+
+test "sessions: test_recurses_into_subdirectories" {
+    provide { Isolated } {
+        with_home { home =>
+            let (path, subagents) = with_subagents(home, ["top"])?
+            std.sys.Fs.make_dir_all("$subagents/workflows/run-1")?
+            std.sys.write_text("$subagents/workflows/run-1/agent-nested.jsonl", "{}\n")?
+            let agents = subagents_in(home, uuid_of(1), .Some(path))
+            agents.sort()
+            assert agents == ["nested", "top"]
+        }?
+    }
+}
+
+test "sessions: test_searches_all_projects_without_directory" {
+    provide { Isolated } {
+        with_home { home =>
+            let folder = project_folder(home, "/some/project")?
+            let id = a_session(folder, SessionSpec {})?
+            std.sys.Fs.make_dir_all("$folder/$id/subagents")?
+            std.sys.write_text("$folder/$id/subagents/agent-x.jsonl", "{}\n")?
+            assert subagents_in(home, id) == ["x"]
+        }?
+    }
+}
+
+test "sessions: TestGetSubagentMessages.test_invalid_session_id" {
+    provide { Isolated } {
+        with_home { home =>
+            assert subagent_messages_in(home, "not-a-uuid", "abc").is_empty()
+            assert subagent_messages_in(home, "", "abc").is_empty()
+        }?
+    }
+}
+
+test "sessions: test_empty_agent_id" { provide { Isolated } { with_home { home => assert subagent_messages_in(home, uuid_of(1), "").is_empty() }? } }
+
+test "sessions: TestGetSubagentMessages.test_nonexistent_session" { provide { Isolated } { with_home { home => assert subagent_messages_in(home, uuid_of(1), "abc").is_empty() }? } }
+
+test "sessions: test_nonexistent_agent" {
+    provide { Isolated } {
+        with_home { home =>
+            let (path, _) = with_subagents(home, ["other"])?
+            assert subagent_messages_in(home, uuid_of(1), "missing", .Some(path)).is_empty()
+        }?
+    }
+}
+
+priv fn write_lines(file: str, lines: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.write_text(file, "${std.text.join(lines, "\n")}\n")? }
+
+test "sessions: TestGetSubagentMessages.test_simple_chain" {
+    let s = uuid_of(1)
+    provide { Isolated } {
+        with_home { home =>
+            let (path, subagents) = with_subagents(home, [])?
+            write_lines("$subagents/agent-abc.jsonl", [
+                entry_line("user", "u1", "", s, "task", ""), entry_line("assistant", "a1", "u1", s, "working", ""),
+                entry_line("user", "u2", "a1", s, "continue", ""), entry_line("assistant", "a2", "u2", s, "done", ""),
+            ])?
+            let messages = subagent_messages_in(home, s, "abc", .Some(path))
+            assert ids_of(messages) == ["u1", "a1", "u2", "a2"]
+            assert messages[0].kind == .User
+            assert messages[0].session_id == s
+            assert dig(messages[0].message, "content") == json_str("task")
+            assert messages[0].parent_tool_use_id.is_none()
+            assert messages[3].kind == .Assistant
+        }?
+    }
+}
+
+/// Writes the transcript of a subagent, and its metadata when there is any.
+priv fn write_agent(folder: str, agent: str, metadata: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(folder)?
+    write_lines("$folder/agent-$agent.jsonl", [entry_line("user", "u1", "", "s", "hi", ""), entry_line("assistant", "a1", "u1", "s", "hello", "")])?
+    if !metadata.is_empty() { std.sys.write_text("$folder/agent-$agent.meta.json", metadata)? }
+}
+
+test "sessions: test_finds_agent_in_nested_subdirectory" {
+    provide { Isolated } {
+        with_home { home =>
+            let (path, subagents) = with_subagents(home, [])?
+            write_agent("$subagents/workflows/run-1", "deep", "")?
+            assert ids_of(subagent_messages_in(home, uuid_of(1), "deep", .Some(path))) == ["u1", "a1"]
+        }?
+    }
+}
+
+/// The origins the messages of the subagent `x` name, when it has this metadata.
+priv fn origins(metadata: str, below: str = "") -> Vec<AgentOrigin> needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let found: Vec<AgentOrigin> = []
+    with_home { home =>
+        let (path, subagents) = with_subagents(home, [])?
+        write_agent("$subagents$below", "x", metadata)?
+        for m in subagent_messages_in(home, uuid_of(1), "x", .Some(path)) { found.push(AgentOrigin { tool_use_id: m.parent_tool_use_id.clone(), agent_id: m.parent_agent_id.clone() }) }
+    }?
+    found
+}
+
+test "sessions: test_parent_ids_recovered_from_meta_sidecar" {
+    provide { Isolated } {
+        let expected = AgentOrigin { tool_use_id: .Some("toolu_01ABC"), agent_id: .Some("a-parent") }
+        assert origins(r#"{"agentType": "general-purpose", "toolUseId": "toolu_01ABC", "parentAgentId": "a-parent", "spawnDepth": 2}"#)? == [expected.clone(), expected]
+    }
+}
+
+test "sessions: test_parent_ids_from_nested_meta_sidecar" {
+    provide { Isolated } {
+        let expected = AgentOrigin { tool_use_id: .Some("toolu_nested") }
+        assert origins(r#"{"toolUseId": "toolu_nested"}"#, "/workflows/run-1")? == [expected.clone(), expected]
+    }
+}
+
+test "sessions: test_parent_ids_none_when_sidecar_missing_or_unusable" {
+    provide { Isolated } {
+        for metadata in ["", "not json {", r#"{"agentType": "general-purpose"}"#, r#"{"toolUseId": 42, "parentAgentId": ["x"]}"#] { assert origins(metadata)? == [AgentOrigin {}, AgentOrigin {}] }
+    }
+}
+
+test "sessions: test_unreadable_sidecar_degrades_to_none" {
+    provide { Isolated } {
+        with_home { home =>
+            let (path, subagents) = with_subagents(home, [])?
+            write_agent(subagents, "x", "")?
+            std.sys.Fs.make_dir_all("$subagents/agent-x.meta.json")?
+            let messages = subagent_messages_in(home, uuid_of(1), "x", .Some(path))
+            assert messages.len() == 2
+            for m in messages { assert m.parent_tool_use_id.is_none() && m.parent_agent_id.is_none() }
+        }?
+    }
+}
+
+test "sessions: test_skips_corrupt_lines" {
+    provide { Isolated } {
+        with_home { home =>
+            let (path, subagents) = with_subagents(home, [])?
+            write_lines("$subagents/agent-x.jsonl", [entry_line("user", "u1", "", "s", "hi", ""), "not valid json {", "", entry_line("assistant", "a1", "u1", "s", "ok", "")])?
+            assert ids_of(subagent_messages_in(home, uuid_of(1), "x", .Some(path))) == ["u1", "a1"]
+        }?
+    }
+}
+
+test "sessions: TestGetSubagentMessages.test_limit_and_offset" {
+    let s = uuid_of(1)
+    provide { Isolated } {
+        with_home { home =>
+            let (path, subagents) = with_subagents(home, [])?
+            write_lines("$subagents/agent-p.jsonl", six_messages())?
+            assert subagent_messages_in(home, s, "p", .Some(path.clone())).len() == 6
+            assert ids_of(subagent_messages_in(home, s, "p", .Some(path.clone()), .Some(2))) == ["m0", "m1"]
+            assert ids_of(subagent_messages_in(home, s, "p", .Some(path.clone()), .Some(2), 2)) == ["m2", "m3"]
+            assert ids_of(subagent_messages_in(home, s, "p", .Some(path.clone()), .None, 4)) == ["m4", "m5"]
+            assert subagent_messages_in(home, s, "p", .Some(path), .Some(0)).len() == 6
+        }?
+    }
+}
+
+test "sessions: test_empty_agent_file" {
+    provide { Isolated } {
+        with_home { home =>
+            let (path, subagents) = with_subagents(home, [])?
+            std.sys.write_text("$subagents/agent-empty.jsonl", "")?
+            assert subagent_messages_in(home, uuid_of(1), "empty", .Some(path)).is_empty()
+        }?
+    }
+}
+
+/// Two paths too long for a folder name, which are the same as far as the name goes.
+priv fn long_alpha() -> str { "/${"x".repeat(210)}/alpha" }
+priv fn long_beta() -> str { "/${"x".repeat(210)}/beta" }
+
+/// The folder of a long path as another build of the CLI names it, with a hash of its own.
+priv fn cli_folder(home: Home, path: str, hash: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let key = project_key_of(path)
+    assert key.len() > 200
+    let name = "${key[0..200]}-$hash"
+    assert name != key
+    let folder = "${home.folder}/.claude/projects/$name"
+    std.sys.Fs.make_dir_all(folder)?
+    folder
+}
+
+test "sessions: test_hash_mismatch_still_resolves" {
+    provide { Isolated } {
+        with_home { home =>
+            let id = a_session(cli_folder(home, long_alpha(), "bunh4sh")?, SessionSpec { cwd: long_alpha() })?
+            assert session_ids(listed(home, .Some(long_alpha()))) == [id.clone()]
+            assert info_of(home, id, .Some(long_alpha())).is_some()
+        }?
+    }
+}
+
+test "sessions: test_other_project_sharing_prefix_not_listed" {
+    provide { Isolated } {
+        with_home { home =>
+            assert project_key_of(long_alpha())[0..200] == project_key_of(long_beta())[0..200]
+            let id = a_session(cli_folder(home, long_alpha(), "bunh4sh")?, SessionSpec { cwd: long_alpha() })?
+            assert listed(home, .Some(long_beta())).is_empty()
+            assert info_of(home, id, .Some(long_beta())).is_none()
+        }?
+    }
+}
+
+test "sessions: test_two_long_projects_sharing_prefix_resolve_separately" {
+    provide { Isolated } {
+        with_home { home =>
+            let a = a_session(cli_folder(home, long_alpha(), "bunaaa")?, SessionSpec { cwd: long_alpha() }, 1)?
+            let b = a_session(cli_folder(home, long_beta(), "bunbbb")?, SessionSpec { cwd: long_beta() }, 2)?
+            assert session_ids(listed(home, .Some(long_alpha()))) == [a]
+            assert session_ids(listed(home, .Some(long_beta()))) == [b]
+        }?
+    }
+}
+
+/// What the two long projects list when `alpha`'s folder holds one session with these lines.
+priv fn long_listing(lines: Vec<str>) -> (Vec<str>, Vec<str>) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let alpha: Vec<str> = []
+    let beta: Vec<str> = []
+    with_home { home =>
+        let _ = write_session(cli_folder(home, long_alpha(), "bunh4sh")?, uuid_of(1), lines)?
+        alpha = session_ids(listed(home, .Some(long_alpha())))
+        beta = session_ids(listed(home, .Some(long_beta())))
+    }?
+    (alpha, beta)
+}
+
+test "sessions: test_relocated_stamp_outranks_stale_head_cwd" {
+    provide { Isolated } {
+        let (alpha, _) = long_listing([r#"{"type":"user","cwd":"/somewhere/else","message":{"role":"user","content":"hello"}}"#, "{\"type\":\"relocated\",\"relocatedCwd\":\"${long_alpha()}\"}"])?
+        assert alpha == [uuid_of(1)]
+    }
+}
+
+test "sessions: test_relocated_stamp_nested_in_tool_payload_ignored" {
+    provide { Isolated } {
+        let (alpha, beta) = long_listing([
+            "{\"type\":\"user\",\"cwd\":\"${long_alpha()}\",\"message\":{\"role\":\"user\",\"content\":\"hello\"}}",
+            "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"x\",\"name\":\"mcp__foo__bar\",\"input\":{\"type\":\"relocated\",\"relocatedCwd\":\"${long_beta()}\"}}]}}",
+        ])?
+        assert beta.is_empty()
+        assert alpha == [uuid_of(1)]
+    }
+}
+
+test "sessions: test_nested_cwd_before_top_level_stamp_ignored" {
+    provide { Isolated } {
+        let (alpha, beta) = long_listing(["{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"run the tool\"},\"toolUseResult\":{\"cwd\":\"${long_beta()}\"},\"cwd\":\"${long_alpha()}\"}"])?
+        assert beta.is_empty()
+        assert alpha == [uuid_of(1)]
+    }
+}
+
+test "sessions: test_nested_only_cwd_line_skipped_for_later_genuine_stamp" {
+    provide { Isolated } {
+        let (alpha, beta) = long_listing([
+            "{\"type\":\"summary\",\"summary\":\"earlier work\",\"leafUuid\":\"22222222-2222-2222-2222-222222222222\",\"toolUseResult\":{\"cwd\":\"${long_beta()}\"}}",
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hi\"},\"cwd\":\"${long_alpha()}\"}",
+        ])?
+        assert beta.is_empty()
+        assert alpha == [uuid_of(1)]
+    }
+}
+
+test "sessions: test_exact_dir_resolves_without_cwd_evidence" {
+    provide { Isolated } {
+        with_home { home =>
+            let id = a_session(project_folder(home, long_alpha())?, SessionSpec {})?
+            assert session_ids(listed(home, .Some(long_alpha()))) == [id]
+        }?
+    }
+}
+
+test "sessions: test_fallback_dir_without_cwd_evidence_not_matched" {
+    provide { Isolated } {
+        with_home { home =>
+            let _ = a_session(cli_folder(home, long_alpha(), "bunh4sh")?, SessionSpec {})?
+            assert listed(home, .Some(long_alpha())).is_empty()
+        }?
+    }
+}
+
+test "sessions: test_worktree_scan_verifies_prefix_matches" {
+    provide { Isolated } {
+        with_home { home =>
+            let main = canonical_path("/main/repo")
+            let own = a_session(project_folder(home, main)?, SessionSpec { cwd: main.clone() }, 1)?
+            let tree = a_session(cli_folder(home, long_alpha(), "bunh4sh")?, SessionSpec { cwd: long_alpha() }, 2)?
+            let _ = a_session(cli_folder(home, long_beta(), "bunzzz")?, SessionSpec { cwd: long_beta() }, 3)?
+            let ids = session_ids(listed_with_trees(home, main, [main.clone(), long_alpha()]))
+            ids.sort()
+            assert ids == [own, tree]
+        }?
+    }
+}
+
+test "sessions: test_long_first_prompt_still_resolves" {
+    provide { Isolated } {
+        with_home { home =>
+            let line = "{\"type\":\"user\",\"uuid\":\"u1\",\"parentUuid\":null,\"sessionId\":\"${uuid_of(1)}\",\"message\":{\"role\":\"user\",\"content\":\"${"x".repeat(100_000)}\"},\"cwd\":\"${long_alpha()}\"}"
+            let _ = write_session(cli_folder(home, long_alpha(), "bunh4sh")?, uuid_of(1), [line])?
+            assert messages_in(home, uuid_of(1), .Some(long_alpha())).len() == 1
+        }?
+    }
+}
+
+test "sessions: test_unparseable_sibling_does_not_break_lookup" {
+    provide { Isolated } {
+        with_home { home =>
+            let other = cli_folder(home, long_beta(), "aaa")?
+            let _ = write_session(other, uuid_of(2), ["{\"cwd\":${"[".repeat(200_000)}"])?
+            std.sys.Fs.make_dir_all("$other/dir.jsonl")?
+            let id = a_session(cli_folder(home, long_alpha(), "bunh4sh")?, SessionSpec { cwd: long_alpha() }, 1)?
+            assert session_ids(listed(home, .Some(long_alpha()))) == [id]
+        }?
+    }
+}
+
+test "sessions: test_worktree_listing_agrees_with_lookup" {
+    provide { Isolated } {
+        with_home { home =>
+            let main = canonical_path("/main/repo")
+            let _ = a_session(project_folder(home, long_alpha())?, SessionSpec { cwd: long_alpha() }, 1)?
+            let _ = a_session(cli_folder(home, long_alpha(), "bunh4sh")?, SessionSpec { cwd: long_alpha() }, 2)?
+            let sessions = listed_with_trees(home, main, [main.clone(), long_alpha()])
+            assert !sessions.is_empty()
+            provide { std.sys.Env.Fixed(home_env(home)), KnownTrees([main.clone(), long_alpha()]) } { for s in sessions { assert session_info(s.session_id, .Some(main.clone())).is_some() } }
+        }?
+    }
+}
+
+test "git worktrees are found from any of them" {
+    provide { Isolated } {
+        with_folder { folder =>
+            // Just enough of a repository with a second worktree for git to list them.
+            for name in ["main/.git/objects", "main/.git/refs", "main/.git/worktrees/side", "side"] { std.sys.Fs.make_dir_all("$folder/$name")? }
+            std.sys.write_text("$folder/main/.git/HEAD", "ref: refs/heads/main\n")?
+            std.sys.write_text("$folder/main/.git/config", "[core]\n\trepositoryformatversion = 0\n\tbare = false\n")?
+            std.sys.write_text("$folder/main/.git/worktrees/side/HEAD", "ref: refs/heads/side\n")?
+            std.sys.write_text("$folder/main/.git/worktrees/side/commondir", "../..\n")?
+            std.sys.write_text("$folder/main/.git/worktrees/side/gitdir", "$folder/side/.git\n")?
+            std.sys.write_text("$folder/side/.git", "gitdir: $folder/main/.git/worktrees/side\n")?
+            provide { Worktrees.Git } {
+                assert Worktrees.list("$folder/main") == ["$folder/main", "$folder/side"]
+                assert Worktrees.list("$folder/side") == ["$folder/main", "$folder/side"]
+                std.sys.Fs.make_dir_all("$folder/plain")?
+                assert Worktrees.list("$folder/plain").is_empty()
+            }
+        }?
+    }
+}

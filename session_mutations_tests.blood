@@ -1,0 +1,612 @@
+namespace claude_agents
+
+/// A session of two entries in the project `proj` of a home.
+priv struct TwoLines { path: str, folder: str, id: str, file: str }
+
+priv fn two_lines(home: Home, prompt: str = "Hello Claude") -> TwoLines needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (path, folder) = new_project(home, "proj")?
+    let file = write_two_lines(folder, uuid_of(1), prompt)?
+    TwoLines { path, folder, id: uuid_of(1), file }
+}
+
+priv fn write_two_lines(folder: str, session_id: str, prompt: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_session(folder, session_id, ["{\"type\": \"user\", \"message\": {\"role\": \"user\", \"content\": \"$prompt\"}}", r#"{"type": "assistant", "message": {"role": "assistant", "content": "Hi!"}}"#])?
+}
+
+priv fn rename_in(home: Home, session_id: str, title: str, directory: Option<str> = .None) needs { std.sys.Fs } fails { Error } {
+    provide { std.sys.Env.Fixed(home_env(home)), Worktrees.Off } { rename_session(session_id, title, directory)? }
+}
+
+priv fn tag_in(home: Home, session_id: str, tag: Option<str>, directory: Option<str> = .None) needs { std.sys.Fs } fails { Error } {
+    provide { std.sys.Env.Fixed(home_env(home)), Worktrees.Off } { tag_session(session_id, tag, directory)? }
+}
+
+priv fn delete_in(home: Home, session_id: str, directory: Option<str> = .None) needs { std.sys.Fs } fails { Error } {
+    provide { std.sys.Env.Fixed(home_env(home)), Worktrees.Off } { delete_session(session_id, directory)? }
+}
+
+priv fn fork_in(home: Home, session_id: str, directory: Option<str> = .None, up_to: Option<str> = .None, title: Option<str> = .None) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    provide { std.sys.Env.Fixed(home_env(home)), Worktrees.Off } { fork_session(session_id, directory, up_to, title)? }
+}
+
+priv fn last_entry(file: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let entries = entries_in(file)?
+    entries[entries.len() - 1].clone()
+}
+
+test "session_mutations: test_append_to_existing_file" {
+    provide { Isolated } {
+        with_folder { folder =>
+            std.sys.write_text("$folder/test.jsonl", "line1\n")?
+            assert append_if_there("$folder/test.jsonl", "line2\n")?
+            assert std.sys.Fs.read_text("$folder/test.jsonl")? == "line1\nline2\n"
+        }?
+    }
+}
+
+test "session_mutations: test_missing_file_returns_false" {
+    provide { Isolated } {
+        with_folder { folder =>
+            assert !append_if_there("$folder/nonexistent.jsonl", "data\n")?
+            assert !std.sys.Fs.exists("$folder/nonexistent.jsonl")?
+        }?
+    }
+}
+
+test "session_mutations: test_missing_parent_dir_returns_false" {
+    provide { Isolated } {
+        with_folder { folder =>
+            assert !append_if_there("$folder/nonexistent/file.jsonl", "data\n")?
+            std.sys.write_text("$folder/plain", "x")?
+            assert !append_if_there("$folder/plain/file.jsonl", "data\n")?
+        }?
+    }
+}
+
+test "session_mutations: test_zero_byte_file_returns_false" {
+    provide { Isolated } {
+        with_folder { folder =>
+            std.sys.write_text("$folder/stub.jsonl", "")?
+            assert !append_if_there("$folder/stub.jsonl", "data\n")?
+            assert std.sys.Fs.read_text("$folder/stub.jsonl")? == ""
+        }?
+    }
+}
+
+test "session_mutations: test_multiple_appends" {
+    provide { Isolated } {
+        with_folder { folder =>
+            std.sys.write_text("$folder/test.jsonl", "line1\n")?
+            assert append_if_there("$folder/test.jsonl", "line2\n")?
+            assert append_if_there("$folder/test.jsonl", "line3\n")?
+            assert std.sys.Fs.read_text("$folder/test.jsonl")? == "line1\nline2\nline3\n"
+        }?
+    }
+}
+
+test "session_mutations: TestRenameSession.test_invalid_session_id_raises" {
+    provide { Isolated } {
+        with_home { home => for id in ["not-a-uuid", ""] { assert (try rename_in(home, id, "title")) is .Err(.Invalid { message }) && message == "Invalid session_id: $id" } }?
+    }
+}
+
+test "session_mutations: test_empty_title_raises" {
+    provide { Isolated } {
+        with_home { home =>
+            let s = two_lines(home)?
+            for title in ["", "   ", "\n\t"] { assert (try rename_in(home, s.id, title, .Some(s.path.clone()))) is .Err(.Invalid { message }) && message == "title must be non-empty" }
+        }?
+    }
+}
+
+test "session_mutations: TestRenameSession.test_session_not_found_raises" {
+    provide { Isolated } {
+        with_home { home =>
+            let (path, _) = new_project(home, "proj")?
+            let result = try rename_in(home, uuid_of(1), "title", .Some(path.clone()))
+            assert is_missing(result)
+            assert text_of_failure(result) == "Session ${uuid_of(1)} not found in project directory for $path"
+        }?
+    }
+}
+
+test "session_mutations: test_no_projects_dir_raises" {
+    provide { Isolated } {
+        with_home { home =>
+            let result = try rename_in(missing_home(home), uuid_of(1), "title")
+            assert is_missing(result)
+            assert text_of_failure(result).contains("no projects directory")
+        }?
+    }
+}
+
+test "session_mutations: test_appends_custom_title_entry" {
+    provide { Isolated } {
+        with_home { home =>
+            let s = two_lines(home)?
+            rename_in(home, s.id, "My New Title", .Some(s.path.clone()))?
+            assert same_json(last_entry(s.file)?, "{\"type\":\"custom-title\",\"customTitle\":\"My New Title\",\"sessionId\":\"${s.id}\"}")?
+        }?
+    }
+}
+
+test "session_mutations: test_title_trimmed_before_storing" {
+    provide { Isolated } {
+        with_home { home =>
+            let s = two_lines(home)?
+            rename_in(home, s.id, "  Trimmed Title  ", .Some(s.path.clone()))?
+            assert text_at(last_entry(s.file)?, "customTitle") == "Trimmed Title"
+        }?
+    }
+}
+
+test "session_mutations: test_last_wins_via_list_sessions" {
+    provide { Isolated } {
+        with_home { home =>
+            let s = two_lines(home, "original")?
+            for title in ["First Title", "Second Title", "Final Title"] { rename_in(home, s.id, title, .Some(s.path.clone()))? }
+            let sessions = listed(home, .Some(s.path.clone()))
+            assert sessions.len() == 1
+            assert sessions[0].custom_title == .Some("Final Title")
+            assert sessions[0].summary == "Final Title"
+        }?
+    }
+}
+
+test "session_mutations: test_search_all_projects" {
+    provide { Isolated } {
+        with_home { home =>
+            let file = write_two_lines(project_folder(home, "/some/project")?, uuid_of(1), "hi")?
+            rename_in(home, uuid_of(1), "Found Without Dir")?
+            assert text_at(last_entry(file)?, "customTitle") == "Found Without Dir"
+        }?
+    }
+}
+
+test "session_mutations: test_skips_zero_byte_stub" {
+    provide { Isolated } {
+        with_home { home =>
+            let stub = "${project_folder(home, "/aaa/project")?}/${uuid_of(1)}.jsonl"
+            std.sys.write_text(stub, "")?
+            let real = write_two_lines(project_folder(home, "/zzz/project")?, uuid_of(1), "real")?
+            rename_in(home, uuid_of(1), "New Title")?
+            assert std.sys.Fs.read_text(stub)? == ""
+            assert std.sys.Fs.read_text(real)?.contains("\"customTitle\":\"New Title\"")
+        }?
+    }
+}
+
+test "session_mutations: TestRenameSession.test_compact_json_format" {
+    provide { Isolated } {
+        with_home { home =>
+            let s = two_lines(home)?
+            rename_in(home, s.id, "Title", .Some(s.path.clone()))?
+            assert lines_in(s.file)?[2] == "{\"type\":\"custom-title\",\"customTitle\":\"Title\",\"sessionId\":\"${s.id}\"}"
+        }?
+    }
+}
+
+test "session_mutations: TestTagSession.test_invalid_session_id_raises" {
+    provide { Isolated } {
+        with_home { home => for id in ["not-a-uuid", ""] { assert (try tag_in(home, id, .Some("tag"))) is .Err(.Invalid { message }) && message == "Invalid session_id: $id" } }?
+    }
+}
+
+test "session_mutations: test_empty_tag_raises" {
+    provide { Isolated } {
+        with_home { home =>
+            let s = two_lines(home)?
+            for tag in ["", "   "] { assert (try tag_in(home, s.id, .Some(tag.clone()), .Some(s.path.clone()))) is .Err(.Invalid { message }) && message.starts_with("tag must be non-empty") }
+        }?
+    }
+}
+
+test "session_mutations: TestTagSession.test_session_not_found_raises" {
+    provide { Isolated } {
+        with_home { home =>
+            let (path, _) = new_project(home, "proj")?
+            assert is_missing(try tag_in(home, uuid_of(1), .Some("tag"), .Some(path)))
+        }?
+    }
+}
+
+test "session_mutations: test_appends_tag_entry" {
+    provide { Isolated } {
+        with_home { home =>
+            let s = two_lines(home)?
+            tag_in(home, s.id, .Some("experiment"), .Some(s.path.clone()))?
+            assert same_json(last_entry(s.file)?, "{\"type\":\"tag\",\"tag\":\"experiment\",\"sessionId\":\"${s.id}\"}")?
+        }?
+    }
+}
+
+test "session_mutations: test_tag_trimmed" {
+    provide { Isolated } {
+        with_home { home =>
+            let s = two_lines(home)?
+            tag_in(home, s.id, .Some("  my-tag  "), .Some(s.path.clone()))?
+            assert text_at(last_entry(s.file)?, "tag") == "my-tag"
+        }?
+    }
+}
+
+test "session_mutations: test_none_clears_tag" {
+    provide { Isolated } {
+        with_home { home =>
+            let s = two_lines(home)?
+            tag_in(home, s.id, .Some("original-tag"), .Some(s.path.clone()))?
+            tag_in(home, s.id, .None, .Some(s.path.clone()))?
+            assert same_json(last_entry(s.file)?, "{\"type\":\"tag\",\"tag\":\"\",\"sessionId\":\"${s.id}\"}")?
+            assert listed(home, .Some(s.path.clone()))[0].tag.is_none()
+        }?
+    }
+}
+
+test "session_mutations: test_last_wins" {
+    provide { Isolated } {
+        with_home { home =>
+            let s = two_lines(home)?
+            for tag in ["first", "second", "third"] { tag_in(home, s.id, .Some(tag.clone()), .Some(s.path.clone()))? }
+            assert text_at(last_entry(s.file)?, "tag") == "third"
+            assert of_type(entries_in(s.file)?, "tag").len() == 3
+        }?
+    }
+}
+
+test "session_mutations: TestTagSession.test_compact_json_format" {
+    provide { Isolated } {
+        with_home { home =>
+            let s = two_lines(home)?
+            tag_in(home, s.id, .Some("mytag"), .Some(s.path.clone()))?
+            assert lines_in(s.file)?[2] == "{\"type\":\"tag\",\"tag\":\"mytag\",\"sessionId\":\"${s.id}\"}"
+        }?
+    }
+}
+
+test "session_mutations: test_unicode_sanitization" {
+    provide { Isolated } {
+        with_home { home =>
+            let s = two_lines(home)?
+            tag_in(home, s.id, .Some("clean\u{200b}tag\u{feff}"), .Some(s.path.clone()))?
+            assert text_at(last_entry(s.file)?, "tag") == "cleantag"
+        }?
+    }
+}
+
+test "session_mutations: test_sanitization_rejects_pure_invisible" {
+    provide { Isolated } {
+        with_home { home =>
+            let s = two_lines(home)?
+            assert (try tag_in(home, s.id, .Some("\u{200b}\u{200c}\u{feff}"), .Some(s.path.clone()))) is .Err(.Invalid { message }) && message.starts_with("tag must be non-empty")
+        }?
+    }
+}
+
+test "session_mutations: test_passthrough_clean_string" { for text in ["hello", "tag-with-dashes_123"] { assert only_visible(text) == text } }
+
+test "session_mutations: test_strips_zero_width" { for text in ["a\u{200b}b", "a\u{200c}b", "a\u{200d}b"] { assert only_visible(text) == "ab" } }
+
+test "session_mutations: test_strips_bom" { assert only_visible("\u{feff}hello") == "hello" }
+
+test "session_mutations: test_strips_directional_marks" { for text in ["a\u{202a}b\u{202c}c", "a\u{2066}b\u{2069}c"] { assert only_visible(text) == "abc" } }
+
+test "session_mutations: test_strips_private_use" { for text in ["a\u{e000}b", "a\u{f8ff}b"] { assert only_visible(text) == "ab" } }
+
+test "session_mutations: test_nfkc_normalization" { assert only_visible("\u{ff21}") == "A" }
+
+test "session_mutations: test_iterative_converges" { assert only_visible("a${"\u{200b}".repeat(20)}b") == "ab" }
+
+test "session_mutations: TestDeleteSession.test_invalid_session_id_raises" {
+    provide { Isolated } { with_home { home => assert (try delete_in(home, "not-a-uuid")) is .Err(.Invalid { message }) && message == "Invalid session_id: not-a-uuid" }? }
+}
+
+test "session_mutations: TestDeleteSession.test_session_not_found_raises" {
+    provide { Isolated } {
+        with_home { home =>
+            let result = try delete_in(home, uuid_of(1))
+            assert is_missing(result)
+            assert text_of_failure(result) == "Session ${uuid_of(1)} not found"
+        }?
+    }
+}
+
+test "session_mutations: test_deletes_session_file" {
+    provide { Isolated } {
+        with_home { home =>
+            let s = two_lines(home)?
+            assert std.sys.Fs.exists(s.file)?
+            delete_in(home, s.id, .Some(s.path.clone()))?
+            assert !std.sys.Fs.exists(s.file)?
+        }?
+    }
+}
+
+test "session_mutations: test_removes_subagent_transcript_dir" {
+    provide { Isolated } {
+        with_home { home =>
+            let s = two_lines(home)?
+            let subagents = "${s.folder}/${s.id}"
+            std.sys.Fs.make_dir_all(subagents)?
+            std.sys.write_text("$subagents/${uuid_of(2)}.jsonl", "{}\n")?
+            delete_in(home, s.id, .Some(s.path.clone()))?
+            assert !std.sys.Fs.exists(s.file)?
+            assert !std.sys.Fs.exists(subagents)?
+        }?
+    }
+}
+
+test "session_mutations: test_deletes_without_directory" {
+    provide { Isolated } {
+        with_home { home =>
+            let file = write_two_lines(project_folder(home, "/any/project")?, uuid_of(1), "hi")?
+            delete_in(home, uuid_of(1))?
+            assert !std.sys.Fs.exists(file)?
+        }?
+    }
+}
+
+test "session_mutations: test_no_longer_in_list_sessions" {
+    provide { Isolated } {
+        with_home { home =>
+            let s = two_lines(home)?
+            assert session_ids(listed(home, .Some(s.path.clone()))) == [s.id.clone()]
+            delete_in(home, s.id, .Some(s.path.clone()))?
+            assert listed(home, .Some(s.path.clone())).is_empty()
+        }?
+    }
+}
+
+/// A session of so many questions and answers on disk: its path, its folder and its file.
+priv fn turns_on_disk(home: Home, turns: u64 = 2) -> TwoLines needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (path, folder) = new_project(home, "proj")?
+    let file = "$folder/${uuid_of(1)}.jsonl"
+    std.sys.write_text(file, jsonl_lines(chain_of(1, turns)))?
+    TwoLines { path, folder, id: uuid_of(1), file }
+}
+
+test "session_mutations: TestForkSession.test_invalid_session_id_raises" {
+    provide { Isolated } { with_home { home => assert (try fork_in(home, "not-a-uuid")) is .Err(.Invalid { message }) && message == "Invalid session_id: not-a-uuid" }? }
+}
+
+test "session_mutations: TestForkSession.test_session_not_found_raises" {
+    provide { Isolated } {
+        with_home { home =>
+            let result = try fork_in(home, uuid_of(1))
+            assert is_missing(result)
+            assert text_of_failure(result) == "Session ${uuid_of(1)} not found"
+        }?
+    }
+}
+
+test "session_mutations: test_invalid_up_to_message_id_raises" {
+    provide { Isolated } { with_home { home => assert (try fork_in(home, uuid_of(1), .None, .Some("not-valid"))) is .Err(.Invalid { message }) && message == "Invalid up_to_message_id: not-valid" }? }
+}
+
+test "session_mutations: test_fork_creates_new_session" {
+    provide { Isolated } {
+        with_home { home =>
+            let s = turns_on_disk(home)?
+            let copy = fork_in(home, s.id, .Some(s.path.clone()))?
+            assert copy != s.id
+            let stat = std.sys.Fs.stat("${s.folder}/$copy.jsonl")?
+            assert stat.kind is .File
+            assert stat.mode & 0o777 == 0o600
+        }?
+    }
+}
+
+test "session_mutations: test_fork_remaps_uuids" {
+    provide { Isolated } {
+        with_home { home =>
+            let s = turns_on_disk(home)?
+            let originals: Vec<str> = [text_at(e, "uuid") for e in entries_in(s.file)?]
+            let messages: Vec<std.json.Value> = [e.clone() for e in entries_in("${s.folder}/${fork_in(home, s.id, .Some(s.path.clone()))?}.jsonl")? if text_at(e, "type") != "custom-title"]
+            assert messages.len() == 4
+            for e in messages {
+                assert is_uuid(text_at(e, "uuid"))
+                assert !originals.contains(text_at(e, "uuid"))
+                assert !originals.contains(text_at(e, "parentUuid"))
+            }
+        }?
+    }
+}
+
+test "session_mutations: test_fork_preserves_message_count" {
+    provide { Isolated } {
+        with_home { home =>
+            let s = turns_on_disk(home, 3)?
+            let copy = fork_in(home, s.id, .Some(s.path.clone()))?
+            let original = messages_in(home, s.id, .Some(s.path.clone()))
+            assert original.len() == 6
+            assert messages_in(home, copy, .Some(s.path.clone())).len() == original.len()
+        }?
+    }
+}
+
+test "session_mutations: test_fork_up_to_message_id" {
+    provide { Isolated } {
+        with_home { home =>
+            let s = turns_on_disk(home, 3)?
+            assert messages_in(home, fork_in(home, s.id, .Some(s.path.clone()), .Some(seeded_id(1, 1)))?, .Some(s.path.clone())).len() == 2
+        }?
+    }
+}
+
+test "session_mutations: test_fork_up_to_message_id_not_found_raises" {
+    provide { Isolated } {
+        with_home { home =>
+            let s = turns_on_disk(home)?
+            assert (try fork_in(home, s.id, .Some(s.path.clone()), .Some(uuid_of(9)))) is .Err(.Invalid { message }) && message == "Message ${uuid_of(9)} not found in session ${s.id}"
+        }?
+    }
+}
+
+priv fn info_among(sessions: Vec<SessionInfo>, id: str) -> SessionInfo fails { std.NotFound } {
+    for s in sessions { if s.session_id == id { return s.clone() } }
+    fail std.NotFound {}
+}
+
+test "session_mutations: test_fork_custom_title" {
+    provide { Isolated } {
+        with_home { home =>
+            let s = turns_on_disk(home)?
+            let copy = fork_in(home, s.id, .Some(s.path.clone()), .None, .Some("My Fork"))?
+            assert info_among(listed(home, .Some(s.path.clone())), copy)?.custom_title == .Some("My Fork")
+        }?
+    }
+}
+
+test "session_mutations: test_fork_default_title_has_suffix" {
+    provide { Isolated } {
+        with_home { home =>
+            let s = turns_on_disk(home)?
+            let copy = fork_in(home, s.id, .Some(s.path.clone()))?
+            assert info_among(listed(home, .Some(s.path.clone())), copy)?.custom_title == .Some("prompt 0 (fork)")
+        }?
+    }
+}
+
+test "session_mutations: test_fork_session_id_in_entries" {
+    provide { Isolated } {
+        with_home { home =>
+            let s = turns_on_disk(home)?
+            let copy = fork_in(home, s.id, .Some(s.path.clone()))?
+            let entries = entries_in("${s.folder}/$copy.jsonl")?
+            assert entries.len() == 5
+            for e in entries { assert text_at(e, "sessionId") == copy }
+        }?
+    }
+}
+
+test "session_mutations: test_fork_forked_from_field" {
+    provide { Isolated } {
+        with_home { home =>
+            let s = turns_on_disk(home)?
+            let entries = entries_in("${s.folder}/${fork_in(home, s.id, .Some(s.path.clone()))?}.jsonl")?
+            for i in 0..4 {
+                assert text_at(dig(entries[i], "forkedFrom"), "sessionId") == s.id
+                assert text_at(dig(entries[i], "forkedFrom"), "messageUuid") == seeded_id(1, i)
+            }
+        }?
+    }
+}
+
+test "session_mutations: test_fork_without_directory" {
+    provide { Isolated } {
+        with_home { home =>
+            let folder = project_folder(home, "/any/project")?
+            std.sys.write_text("$folder/${uuid_of(1)}.jsonl", jsonl_lines(chain_of(1, 2)))?
+            assert std.sys.Fs.exists("$folder/${fork_in(home, uuid_of(1))?}.jsonl")?
+        }?
+    }
+}
+
+test "session_mutations: test_fork_clears_stale_fields" {
+    provide { Isolated } {
+        with_home { home =>
+            let (path, folder) = new_project(home, "proj")?
+            let _ = write_session(folder, uuid_of(1), [entry_line("user", uuid_of(2), "", uuid_of(1), "Hello", r#""timestamp": "2026-03-01T00:00:00Z", "teamName": "test-team", "agentName": "test-agent", "slug": "test-slug", "sourceToolAssistantUUID": "x""#)])?
+            let entries = entries_in("$folder/${fork_in(home, uuid_of(1), .Some(path))?}.jsonl")?
+            assert text_at(entries[0], "type") == "user"
+            for key in ["teamName", "agentName", "slug", "sourceToolAssistantUUID"] { assert json_member(entries[0], key).is_none() }
+        }?
+    }
+}
+
+test "session_mutations: test_fork_keeps_a_message_holding_line_separators" {
+    provide { Isolated } {
+        with_home { home =>
+            let prompt = "one\u{2028}two\u{2029}three\u{85}four"
+            let s = turns_on_disk(home)?
+            let text = std.sys.Fs.read_text(s.file)?.replace("prompt 0", prompt)
+            assert text.contains(prompt)
+            std.sys.write_text(s.file, text)?
+            let messages = messages_in(home, fork_in(home, s.id, .Some(s.path.clone()))?, .Some(s.path.clone()))
+            assert messages.len() == 4
+            assert text_at(messages[0].message, "content") == prompt
+        }?
+    }
+}
+
+/// What a compaction says about the one message it kept and the summary it put before it.
+priv fn compaction_of(kept: str, anchor: str) -> str {
+    "{\"trigger\":\"manual\",\"preservedMessages\":{\"anchorUuid\":\"$anchor\",\"uuids\":[\"$kept\"],\"allUuids\":[\"$kept\"]},\"preservedSegment\":{\"headUuid\":\"$kept\",\"anchorUuid\":\"$anchor\",\"tailUuid\":\"$kept\"}}"
+}
+
+test "session_mutations: test_fork_remaps_messages_kept_by_compaction" {
+    let (boundary, summary, after) = (uuid_of(101), uuid_of(102), uuid_of(103))
+    let original = compaction_of(seeded_id(1, 1), summary)
+    let cases: Vec<(Option<str>, bool)> = [(.None, true), (.Some(after.clone()), true), (.Some(summary.clone()), false), (.Some(boundary.clone()), false)]
+    provide { Isolated } {
+        for (up_to, remapped) in cases {
+            with_home { home =>
+                let s = turns_on_disk(home, 1)?
+                let more: Vec<str> = [
+                    "{\"type\":\"system\",\"subtype\":\"compact_boundary\",\"uuid\":\"$boundary\",\"parentUuid\":null,\"compactMetadata\":$original}",
+                    "{\"type\":\"user\",\"uuid\":\"$summary\",\"parentUuid\":\"$boundary\"}",
+                    "{\"type\":\"user\",\"uuid\":\"$after\",\"parentUuid\":\"$summary\"}",
+                ]
+                assert append_if_there(s.file, "${std.text.join(more, "\n")}\n")?
+                let forked = entries_in("${s.folder}/${fork_in(home, s.id, .None, up_to)?}.jsonl")?
+                let expected = if remapped { compaction_of(text_at(forked[1], "uuid"), text_at(forked[3], "uuid")) } else { original }
+                assert same_json(dig(forked[2], "compactMetadata"), expected)?
+            }?
+        }
+    }
+}
+
+test "session_mutations: test_delete_does_not_resolve_other_project_sharing_prefix" {
+    provide { Isolated } {
+        with_home { home =>
+            let folder = cli_folder(home, long_alpha(), "bunh4sh")?
+            let id = a_session(folder, SessionSpec { cwd: long_alpha() })?
+            std.sys.Fs.make_dir_all("$folder/$id")?
+            std.sys.write_text("$folder/$id/agent.jsonl", "{}\n")?
+            assert is_missing(try delete_in(home, id, .Some(long_beta())))
+            assert std.sys.Fs.exists("$folder/$id.jsonl")?
+            assert std.sys.Fs.exists("$folder/$id/agent.jsonl")?
+        }?
+    }
+}
+
+test "session_mutations: test_delete_own_session_with_hash_mismatch" {
+    provide { Isolated } {
+        with_home { home =>
+            let folder = cli_folder(home, long_alpha(), "bunh4sh")?
+            let id = a_session(folder, SessionSpec { cwd: long_alpha() })?
+            delete_in(home, id, .Some(long_alpha()))?
+            assert !std.sys.Fs.exists("$folder/$id.jsonl")?
+        }?
+    }
+}
+
+test "a fork passes over progress entries, also when they go in a circle" {
+    provide { Isolated } {
+        with_home { home =>
+            let (path, folder) = new_project(home, "proj")?
+            let id = uuid_of(1)
+            let _ = write_session(folder, id, [
+                entry_line("user", uuid_of(11), "", id, "hi", ""), entry_line("progress", uuid_of(12), uuid_of(11), id, "", ""), entry_line("assistant", uuid_of(13), uuid_of(12), id, "hello", ""),
+                entry_line("progress", uuid_of(14), uuid_of(15), id, "", ""), entry_line("progress", uuid_of(15), uuid_of(14), id, "", ""), entry_line("user", uuid_of(16), uuid_of(15), id, "lost", ""),
+            ])?
+            let forked = entries_in("$folder/${fork_in(home, id, .Some(path))?}.jsonl")?
+            assert forked.len() == 4
+            assert text_at(forked[1], "parentUuid") == text_at(forked[0], "uuid")
+            assert dig(forked[2], "parentUuid") is .Null
+        }?
+    }
+}
+
+test "a fork leaves out what subagents said" {
+    provide { Isolated } {
+        with_home { home =>
+            let (path, folder) = new_project(home, "proj")?
+            let id = uuid_of(1)
+            let _ = write_session(folder, id, [
+                entry_line("user", uuid_of(11), "", id, "hi", ""), entry_line("user", uuid_of(12), uuid_of(11), id, "aside", "\"isSidechain\": true"), entry_line("assistant", uuid_of(13), uuid_of(11), id, "hello", ""),
+            ])?
+            let forked = entries_in("$folder/${fork_in(home, id, .Some(path))?}.jsonl")?
+            assert [text_at(dig(e, "message"), "content") for e in forked if dig(e, "message").is_object()] == ["hi", "hello"]
+        }?
+    }
+}

@@ -1,0 +1,55 @@
+namespace claude_agents
+
+priv const EXPLICIT_APP: str = "CLAUDE_AGENT_SDK_CLIENT_APP"
+priv const DERIVED_APP: str = "CLAUDE_AGENT_SDK_DERIVED_CLIENT_APP"
+
+/// The app labels the CLI gets: the one the caller chose, and one derived from the program.
+priv fn app_labels(options: Options, ambient: Vec<(str, str)> = []) -> (Option<str>, Option<str>) needs { std.sys.Host, std.tasks.Tasks, std.Log } fails { Error, std.sys.IoError, std.Malformed } {
+    let env = passed_environment(options, str_map(ambient))?
+    (env.lookup(EXPLICIT_APP), env.lookup(DERIVED_APP))
+}
+
+test "client_app: test_sets_nothing_when_nothing_is_derived" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } { assert app_labels(Options {})? == (.None, .None) }
+}
+
+test "client_app: test_client_app_is_explicit_and_stops_derivation" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } { assert app_labels(Options { client_app: .Some("chosen/1.0") })? == (.Some("chosen/1.0"), .None) }
+}
+
+test "client_app: test_client_app_wins_over_options_env" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let (chosen, _) = app_labels(Options { client_app: .Some("chosen/1.0"), env: str_map([(EXPLICIT_APP.clone(), "from-env")]) })?
+        assert chosen == .Some("chosen/1.0")
+    }
+}
+
+test "client_app: test_options_env_stops_derivation" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } { assert app_labels(Options { env: str_map([(EXPLICIT_APP.clone(), "from-env")]) })? == (.Some("from-env"), .None) }
+}
+
+test "client_app: test_inherited_env_stops_derivation" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } { assert app_labels(Options {}, [(EXPLICIT_APP.clone(), "from-parent")])? == (.Some("from-parent"), .None) }
+}
+
+test "client_app: test_empty_env_value_is_the_opt_out" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } { assert app_labels(Options { env: str_map([(EXPLICIT_APP.clone(), "")]) })? == (.Some(""), .None) }
+}
+
+test "client_app: test_empty_client_app_is_the_opt_out" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } { assert app_labels(Options { client_app: .Some("") })? == (.Some(""), .None) }
+}
+
+test "client_app: test_removes_an_inherited_derived_label_on_opt_out" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let (_, derived) = app_labels(Options { client_app: .Some("") }, [(DERIVED_APP.clone(), "outer-app")])?
+        assert derived.is_none()
+    }
+}
+
+test "client_app: test_derives_nothing_without_a_bundled_cli" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let (_, derived) = app_labels(Options {}, [(DERIVED_APP.clone(), "outer-app")])?
+        assert derived.is_none()
+    }
+}

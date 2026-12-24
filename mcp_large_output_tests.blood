@@ -1,0 +1,107 @@
+namespace claude_agents
+
+/// The CLI writes a tool result to a file once it is longer than this, whatever MAX_MCP_OUTPUT_TOKENS says.
+priv const PERSIST_THRESHOLD: u64 = 50_000
+
+priv fn output_limit(options: Options, ambient: Vec<(str, str)>) -> Option<str> needs { std.sys.Host, std.tasks.Tasks, std.Log } fails { Error, std.sys.IoError, std.Malformed } {
+    passed_environment(options, str_map(ambient))?.lookup("MAX_MCP_OUTPUT_TOKENS")
+}
+
+test "mcp_large_output: test_max_mcp_output_tokens_reaches_subprocess" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } { assert output_limit(Options { env: str_map([("MAX_MCP_OUTPUT_TOKENS", "500000")]) }, [])? == .Some("500000") }
+}
+
+test "mcp_large_output: test_default_absent_when_not_set" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } { assert output_limit(Options {}, [])?.is_none() }
+}
+
+test "mcp_large_output: test_arbitrary_threshold_values_pass_through" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        for limit in ["1", "25000", "1000000"] { assert output_limit(Options { env: str_map([("MAX_MCP_OUTPUT_TOKENS", limit.clone())]) }, [])? == .Some(limit.clone()) }
+    }
+}
+
+test "mcp_large_output: test_inherited_from_os_environ" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } { assert output_limit(Options {}, [("MAX_MCP_OUTPUT_TOKENS", "200000")])? == .Some("200000") }
+}
+
+test "mcp_large_output: test_options_env_overrides_os_environ" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        assert output_limit(Options { env: str_map([("MAX_MCP_OUTPUT_TOKENS", "500000")]) }, [("MAX_MCP_OUTPUT_TOKENS", "1000")])? == .Some("500000")
+    }
+}
+
+test "mcp_large_output: test_claudecode_stripped" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let env = passed_environment(Options {}, str_map([("CLAUDECODE", "1"), ("OTHER_VAR", "kept")]))?
+        assert !env.contains("CLAUDECODE")
+        assert env.lookup("OTHER_VAR") == .Some("kept")
+    }
+}
+
+test "mcp_large_output: test_sdk_managed_vars_always_set" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let env = passed_environment(Options {}, Map.new())?
+        assert env.lookup("CLAUDE_CODE_ENTRYPOINT") == .Some("sdk-py")
+        assert env.contains("CLAUDE_AGENT_SDK_VERSION")
+    }
+}
+
+test "mcp_large_output: test_options_env_cannot_override_sdk_version" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let env = passed_environment(Options { env: str_map([("CLAUDE_AGENT_SDK_VERSION", "0.0.0")]) }, Map.new())?
+        assert env.lookup("CLAUDE_AGENT_SDK_VERSION") == .Some("0.2.205")
+    }
+}
+
+test "mcp_large_output: test_no_layer2_env_var_exists" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let env = passed_environment(Options { env: str_map([("MAX_MCP_OUTPUT_TOKENS", "500000")]) }, Map.new())?
+        assert !env.contains("MAX_TOOL_RESULT_CHARS")
+        assert !env.contains("DISABLE_TOOL_RESULT_PERSISTENCE")
+    }
+}
+
+/// The tool result in a user message with this content.
+priv fn tool_result_of(content: str, is_error: bool = false) -> ToolResultBlock fails { Error, std.json.Bad } {
+    let frame = value(r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_01ABC","content":CONTENT,"is_error":IS_ERROR}]},"parent_tool_use_id":null,"tool_use_result":null,"uuid":"test-uuid-1234"}"#
+        .replace("CONTENT", json_str(content).encode())
+        .replace("IS_ERROR", if is_error { "true" } else { "false" }))?
+    let found: Vec<ToolResultBlock> = []
+    provide { std.Log.Null } {
+        if parse_message(frame)? is .Some(.User(m)) && m.content is .Blocks(blocks) {
+            for b in blocks { if b is .ToolResult(r) { found.push(r.clone()) } }
+        }
+    }
+    if found.len() != 1 { fail Error.Failed { message: "expected one tool result, got ${found.len()}" } }
+    found[0].clone()
+}
+
+priv fn persisted_content() -> str { "<persisted-output>\nOutput too large (73.0KB). Full output saved to: /tmp/.claude/tool-results/abc123.txt\n\nPreview (first 2KB):\n${"x".repeat(2_000)}\n...\n</persisted-output>" }
+
+/// The tool result as text, or "" when it is blocks.
+priv fn result_content(block: ToolResultBlock) -> str { if block.content is .Some(content) { content.as_str() ?? "" } else { "" } }
+
+priv fn is_persisted_output(block: ToolResultBlock) -> bool { result_content(block).starts_with("<persisted-output>") }
+
+test "mcp_large_output: test_inline_content_preserved" {
+    let block = tool_result_of("x".repeat(1_000))?
+    assert result_content(block) == "x".repeat(1_000)
+    assert !is_persisted_output(block)
+}
+
+test "mcp_large_output: test_persisted_output_detectable_by_prefix" { assert result_content(tool_result_of(persisted_content())?).starts_with("<persisted-output>") }
+
+test "mcp_large_output: test_persisted_output_is_not_full_content" {
+    let shown = result_content(tool_result_of(persisted_content())?)
+    assert !shown.is_empty()
+    assert shown.len() < PERSIST_THRESHOLD
+}
+
+test "mcp_large_output: test_error_tool_result_flagged" { assert tool_result_of("tool failed", true)?.is_error == .Some(true) }
+
+test "mcp_large_output: test_normal_tool_result_not_flagged" { assert tool_result_of("x".repeat(1_000), false)?.is_error == .Some(false) }
+
+test "mcp_large_output: test_helper_detects_persisted" { assert is_persisted_output(tool_result_of(persisted_content())?) }
+
+test "mcp_large_output: test_helper_passes_inline" { assert !is_persisted_output(tool_result_of("x".repeat(1_000))?) }

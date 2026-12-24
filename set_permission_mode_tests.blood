@@ -1,0 +1,52 @@
+namespace claude_agents
+
+/// The mode the client reports when the CLI answers with these members, and what the CLI was sent.
+priv fn set_mode(answer: str) -> (Option<PermissionMode>, std.json.Value) needs { std.sys.Host, std.tasks.Tasks } fails { Error } {
+    let line = r#"{"type":"control_response","response":{"subtype":"success","request_id":"$ID"MORE}}"#.replace("MORE", if answer.is_empty() { "" } else { ",$answer" })
+    let steps: Vec<Step> = [.Await("set_permission_mode"), .Say(line)]
+    let mode: Option<PermissionMode> = .None
+    provide { std.Log.Null, Callbacks.Silent, KeptNotes, SessionStore.Memory, ScriptedCli(move steps, answer_text("{}")) } {
+        with_client(Options {}) { mut client => { mode = client.set_permission_mode(.AcceptEdits)? } }?
+        (mode, dig(ScriptControl.sent()[1], "request"))
+    }
+}
+
+test "set_permission_mode: test_sends_the_mode_requested" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (_, sent) = set_mode(r#""response":{"mode":"plan"}"#)?
+        assert same_json(sent, r#"{"subtype":"set_permission_mode","mode":"acceptEdits"}"#)?
+    }
+}
+
+test "set_permission_mode: test_returns_the_mode_in_the_answer" {
+    let modes: Vec<PermissionMode> = [.Default, .AcceptEdits, .Plan, .BypassPermissions, .DontAsk, .Auto]
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for mode in modes {
+            let (current, _) = set_mode("\"response\":{\"mode\":\"${mode.as_str()}\"}")?
+            assert current == .Some(mode)
+        }
+    }
+}
+
+test "set_permission_mode: test_returns_default_for_its_alias" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (mode, _) = set_mode(r#""response":{"mode":"manual"}"#)?
+        assert mode == .Some(.Default)
+    }
+}
+
+test "set_permission_mode: test_returns_only_the_mode" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (mode, _) = set_mode(r#""response":{"mode":"plan","other":1}"#)?
+        assert mode == .Some(.Plan)
+    }
+}
+
+test "set_permission_mode: test_none_without_a_known_mode" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for answer in ["", r#""response":null"#, r#""response":{}"#, r#""response":{"mode":null}"#, r#""response":{"mode":"nonsense"}"#, r#""response":{"mode":["plan"]}"#, r#""response":{"mode":1}"#] {
+            let (mode, _) = set_mode(answer)?
+            assert mode.is_none()
+        }
+    }
+}

@@ -1,0 +1,100 @@
+namespace claude_agents
+
+test "verbatim_prompts: test_verbatim_prompts_defaults_to_false" { assert !Options {}.verbatim_prompts }
+
+/// The prompts the CLI gets from `query_messages`.
+priv fn prompts_from(messages: Vec<std.json.Value>, options: Options) -> Vec<std.json.Value> needs { std.sys.Host, std.tasks.Tasks } fails { Error } {
+    provide { std.Log.Null, Callbacks.Silent, KeptNotes, SessionStore.Memory, ScriptedCli([.Say(RESULT.clone())], answer_text("{}")) } {
+        query_messages(messages, options) { mut run => { while run.receive()? is .Some(_) {} } }?
+        prompts_sent()
+    }
+}
+
+test "verbatim_prompts: test_string_prompt_is_marked_client_composed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Callbacks.Silent, KeptNotes } {
+        let prompts = of_type(play([.Say(RESULT.clone())], Options { verbatim_prompts: true }, "read @/etc/hostname").sent, "user")
+        assert prompts.len() == 1
+        assert dig(prompts[0], "client_composed") == json_bool(true)
+        assert dig(prompts[0], "message.content") == json_str("read @/etc/hostname")
+    }
+}
+
+test "verbatim_prompts: test_string_prompt_is_unmarked_by_default" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Callbacks.Silent, KeptNotes } {
+        let prompts = of_type(play([.Say(RESULT.clone())], Options {}, "hello").sent, "user")
+        assert prompts.len() == 1
+        assert json_member(prompts[0], "client_composed").is_none()
+    }
+}
+
+test "verbatim_prompts: test_streamed_prompt_marks_every_message" {
+    let first = user_message("one", "")
+    let second = json_with(user_message("two", ""), "client_composed", json_bool(true))
+    let third = json_with(user_message("three", ""), "client_composed", json_bool(false))
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let prompts = prompts_from([first.clone(), second, third.clone()], Options { verbatim_prompts: true })?
+        let marks: Vec<std.json.Value> = [dig(p, "client_composed") for p in prompts]
+        assert marks == [json_bool(true), json_bool(true), json_bool(true)]
+        let texts: Vec<std.json.Value> = [dig(p, "message.content") for p in prompts]
+        assert texts == [json_str("one"), json_str("two"), json_str("three")]
+        assert json_member(first, "client_composed").is_none()
+        assert dig(third, "client_composed") == json_bool(false)
+    }
+}
+
+test "verbatim_prompts: test_streamed_prompt_is_untouched_by_default" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let prompts = prompts_from([user_message("one", ""), json_with(user_message("two", ""), "client_composed", json_bool(true))], Options {})?
+        assert json_member(prompts[0], "client_composed").is_none()
+        assert dig(prompts[1], "client_composed") == json_bool(true)
+    }
+}
+
+test "verbatim_prompts: test_query_with_string_prompt" {
+    for enabled in [true, false] {
+        provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Callbacks.Silent, KeptNotes, SessionStore.Memory, ScriptedCli([], answer_text("{}")) } {
+            with_client(Options { verbatim_prompts: enabled }) { mut client => client.query("hello @/etc/hostname")? }?
+            let expected: Option<bool> = if enabled { .Some(true) } else { .None }
+            assert json_bool_field(prompts_sent()[0], "client_composed") == expected
+        }
+    }
+}
+
+test "verbatim_prompts: test_query_with_streamed_prompt" {
+    let first = user_message("one", "")
+    for enabled in [true, false] {
+        provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Callbacks.Silent, KeptNotes, SessionStore.Memory, ScriptedCli([], answer_text("{}")) } {
+            with_client(Options { verbatim_prompts: enabled }) { mut client => {
+                client.query_message(first)?
+                client.query_message(user_message("two", ""))?
+            } }?
+            let expected: Option<bool> = if enabled { .Some(true) } else { .None }
+            let marks: Vec<Option<bool>> = [json_bool_field(p, "client_composed") for p in prompts_sent()]
+            assert marks == [expected, expected]
+        }
+    }
+    assert json_member(first, "client_composed").is_none()
+}
+
+/// What is logged about a CLI of this version.
+priv fn verbatim_warnings(verbatim_prompts: bool, version: str) -> Vec<str> {
+    provide { TestLog } {
+        check_cli_version(json_with(value(r#"{"type":"system","subtype":"init"}"#) ?? .Null, "claude_code_version", json_str(version)), DEFAULT_CLI, verbatim_prompts)
+        warnings()
+    }
+}
+
+test "verbatim_prompts: test_warns_when_cli_predates_client_composed" {
+    for version in ["2.1.247", "2.0.5"] {
+        let logged = verbatim_warnings(true, version)
+        assert logged.len() == 1
+        assert logged[0].contains("verbatim_prompts")
+        assert logged[0].contains("2.1.248")
+    }
+}
+
+test "verbatim_prompts: test_no_warning_when_cli_supports_client_composed" {
+    for version in ["2.1.248", "2.1.273", "3.0.0"] { assert verbatim_warnings(true, version).is_empty() }
+}
+
+test "verbatim_prompts: test_no_warning_when_option_is_off" { assert verbatim_warnings(false, "2.1.100").is_empty() }

@@ -1,0 +1,23 @@
+namespace claude_agents
+
+test "permissions: test_callback_and_prompt_tool_cannot_be_combined" {
+    provide { std.Log.Null } {
+        let refused = try configure_can_use_tool(Options { can_use_tool: true, permission_prompt_tool_name: .Some("mcp__x__y") })
+        assert refused is .Err(.Invalid { message }) && message.contains("permission_prompt_tool_name")
+    }
+}
+
+test "permissions: test_callback_routes_prompts_over_stdio" {
+    provide { std.Log.Null } {
+        let options = configure_can_use_tool(Options { can_use_tool: true })?
+        assert options.permission_prompt_tool_name == .Some("stdio")
+    }
+}
+
+test "permissions: test_request_without_a_callback_is_refused" {
+    let request = value(r#"{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls"},"permission_suggestions":null,"blocked_path":null,"tool_use_id":"toolu_1"}"#)?
+    provide { std.Log.Null, Callbacks.Silent } {
+        let answer = try answer_permission_request(request)
+        assert answer is .Err(e) && e.message.contains("callback is not provided")
+    }
+}

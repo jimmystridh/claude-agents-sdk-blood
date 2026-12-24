@@ -1,0 +1,129 @@
+namespace claude_agents
+
+/// The messages of one answer, from `Client.receive_response`. `next` gives them one at a time and `.None` at the end.
+pub struct Response {
+    priv phase: Response.Phase = .Fresh
+    /// A prompt was unanswered when reading began, so its answer is this one's.
+    priv had_own_prompt: bool = false
+    /// This answer has shown the result of one of the caller's prompts.
+    priv answered: bool = false
+    /// The wait between turns has no end, because a background agent runs.
+    priv held_for_agent: bool = false
+    priv deadline: Option<u64> = .None
+}
+
+@derive(Copy, Eq)
+priv enum Response.Phase {
+    Fresh
+    /// No result yet.
+    First
+    /// A result has come and the CLI is still busy.
+    Waiting
+    /// A turn started after that result. Its own result ends the wait, not an idle state just
+    /// before it.
+    InTurn
+    Done
+}
+
+/// The answer to the prompts sent so far: everything up to and including the next result.
+///
+/// With `Options.wait_for_background_agents` it goes on past that result while background agents
+/// run and until the turns they start are done. It then also ends when the next prompt is sent, and
+/// after `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS` without a new turn.
+pub fn Response.next(mut r: Response, mut c: Client) -> Option<Message> needs { Transport, std.Log, std.sys.Clock } fails { Error } {
+    if r.phase == .Fresh {
+        r.phase = .First
+        r.had_own_prompt = PromptLedger.waiting(c.prompts) > 0
+    }
+    if r.phase == .Done { return .None }
+    if !c.counts_prompts {
+        let message = c.receive()?
+        if message.is_none() || message is .Some(.Result(_)) { r.phase = .Done }
+        return message
+    }
+    loop {
+        let later_prompt = (r.answered || !r.had_own_prompt) && PromptLedger.waiting(c.prompts) > 0
+        if r.waits() && later_prompt { return r.end() }
+        let .Some(frame) = next_frame(mut c, r.deadline)? else {
+            let ran_out = r.deadline is .Some(at) && std.sys.Clock.now() >= at
+            if ran_out && !c.ended && RunState.has_tasks(c.run) {
+                // An agent started just as the time ran out, and the ceiling doesn't cut one off.
+                r.deadline = .None
+                r.held_for_agent = true
+                continue
+            }
+            return r.end()
+        }
+        if is_state_frame(frame) {
+            let done = r.on_state(c)
+            let shown: Option<Message> = if is_host_only_frame(frame) { .None } else { parse_message(frame)? }
+            if done { r.phase = .Done }
+            if shown.is_some() { return shown }
+            if done { return .None }
+            continue
+        }
+        let message = parse_message(frame)?
+        if message is .Some(.Result(_)) { r.on_result(c, frame) } else { r.on_other(c, frame) }
+        if message.is_some() { return message }
+    }
+}
+
+priv fn Response.end(mut r: Response) -> Option<Message> {
+    r.phase = .Done
+    .None
+}
+
+priv fn Response.waits(r: Response) -> bool { r.phase == .Waiting || r.phase == .InTurn }
+
+/// Whether a state the CLI reports ends the answer.
+priv fn Response.on_state(mut r: Response, c: Client) -> bool needs { std.sys.Clock } {
+    let idle = c.prompts.state == .Some("idle")
+    if !r.waits() {
+        // An interrupt between turns stops the background agents, and no result follows.
+        return c.prompts.interrupted && idle && PromptLedger.waiting(c.prompts) == 0
+    }
+    if idle {
+        if r.phase == .Waiting && (r.answered || PromptLedger.waiting(c.prompts) == 0) { return true }
+        r.deadline = .Some(idle_deadline(c.run.ceiling_ms))
+    } else if c.prompts.state == .Some("requires_action") {
+        r.deadline = .None
+    } else if r.phase == .Waiting {
+        r.wait_between_turns(c)
+    }
+    false
+}
+
+priv fn Response.on_result(mut r: Response, c: Client, frame: std.json.Value) needs { std.sys.Clock } {
+    if c.prompts.last_result_answered { r.answered = true }
+    let more = PromptLedger.waiting(c.prompts) > 0 || queued_turn_count(frame) > 0
+    let idle = c.prompts.state == .Some("idle")
+    if c.prompts.state.is_none() || (r.answered && more) || (idle && !more) {
+        r.phase = .Done
+        return
+    }
+    r.phase = .Waiting
+    r.wait_between_turns(c)
+    if idle && !RunState.has_tasks(c.run) { r.deadline = .Some(idle_deadline(c.run.ceiling_ms)) }
+}
+
+priv fn Response.on_other(mut r: Response, c: Client, frame: std.json.Value) needs { std.sys.Clock } {
+    if !r.waits() { return }
+    if starts_main_turn(frame) {
+        r.phase = .InTurn
+        r.deadline = .None
+    } else if r.phase == .Waiting && r.held_for_agent != RunState.has_tasks(c.run) {
+        r.wait_between_turns(c)
+    }
+}
+
+/// Starts the wait over. It has no end while an agent runs or a person has to answer.
+priv fn Response.wait_between_turns(mut r: Response, c: Client) needs { std.sys.Clock } {
+    r.held_for_agent = RunState.has_tasks(c.run)
+    let open_ended = r.held_for_agent || c.prompts.state == .Some("requires_action") || c.run.ceiling_ms == 0
+    r.deadline = if open_ended { .None } else { .Some(std.sys.Clock.now().saturating_add(c.run.ceiling_ms * 1_000_000)) }
+}
+
+priv fn idle_deadline(ceiling_ms: u64) -> u64 needs { std.sys.Clock } {
+    let grace = if ceiling_ms > 0 && ceiling_ms < IDLE_GRACE_MS { ceiling_ms } else { IDLE_GRACE_MS }
+    std.sys.Clock.now().saturating_add(grace * 1_000_000)
+}

@@ -1,0 +1,148 @@
+namespace claude_agents
+
+/// An empty store and no login from the Keychain, for tests that aren't about either.
+priv layer NoStore = { SessionStore.Memory, SavedLogin.Off }
+
+/// Records what is logged, as "level message".
+priv layer TestLog: std.Log, TestLogControl {
+    let lines: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+    fn enabled(_level: std.log.Level, _target: str) -> bool { true }
+    fn emit(level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, _fields: [std.log.Field]) {
+        std.sync.Shared.with_mutex(lines, { mut l => l.push("${level.as_str()} $msg") })
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move open) }
+    fn logged() -> Vec<str> { std.sync.Shared.with_mutex(lines, { mut l => l.clone() }) }
+}
+
+priv shareable service TestLogControl { fn logged() -> Vec<str>; }
+
+/// The warnings logged so far, without their level.
+priv fn warnings() -> Vec<str> needs { TestLogControl } {
+    [line[5..line.len()].clone() for line in TestLogControl.logged() if line.starts_with("warn ")]
+}
+
+/// Whether two JSON texts say the same, whatever the order of their members.
+priv fn same_json(a: std.json.Value, b: str) -> bool fails { std.json.Bad } { json_same(a, value(b)?) }
+
+priv fn text_of_failure<T: ?Discard>(result: Result<T, Error>) -> str {
+    if result is .Err(e) { e.text() } else { "" }
+}
+
+/// `v` at a dotted path; a number is a place in a list.
+priv fn dig(v: std.json.Value, path: str) -> std.json.Value {
+    let node = v.clone()
+    for key in path.split(".") {
+        node = if node.is_array() {
+            let i = std.num.parse_u64(key) ?? 0
+            if node.at_view(i) is .Some(item) { item.to_owned() } else { .Null }
+        } else { json_field(node, key) ?? .Null }
+    }
+    node
+}
+
+priv const DEFAULT_CLI: str = "/usr/bin/claude"
+
+/// The command line for these options, on POSIX unless told otherwise.
+priv fn command_for(options: Options, flavor: std.path.PathFlavor = .Posix) -> Vec<str> needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    build_command(options, DEFAULT_CLI.clone(), current_environment(), flavor)?
+}
+
+/// Why no command line can be built from these options, or "" if one can.
+priv fn command_refusal(options: Options, flavor: std.path.PathFlavor = .Posix) -> str needs { std.sys.Fs, std.sys.Env } {
+    let built = try command_for(options, flavor)
+    if built is .Err(e) { e.text() } else { "" }
+}
+
+/// The values passed for `flag`, all attached as `--flag=value`.
+priv fn flag_values(cmd: Vec<str>, flag: str) -> Vec<str> {
+    assert !cmd.contains(flag)
+    [arg[flag.len() + 1..arg.len()].clone() for arg in cmd if arg.starts_with("$flag=")]
+}
+
+priv fn flag_value(cmd: Vec<str>, flag: str) -> str {
+    let values = flag_values(cmd, flag)
+    assert values.len() == 1
+    values[0].clone()
+}
+
+/// The value of a flag passed as two arguments.
+priv fn two_argument_value(cmd: Vec<str>, flag: str) -> str {
+    let found: Vec<str> = []
+    for i in 0..cmd.len() {
+        assert !cmd[i].starts_with("$flag=")
+        if cmd[i] == flag { found.push(cmd[i + 1].clone()) }
+    }
+    assert found.len() == 1
+    found[0].clone()
+}
+
+priv fn has_flag(cmd: Vec<str>, flag: str) -> bool {
+    for arg in cmd { if arg == flag || arg.starts_with("$flag=") { return true } }
+    false
+}
+
+priv fn str_map(pairs: Vec<(str, str)>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for (k, v) in pairs { out.insert(k.clone(), v.clone()) }
+    out
+}
+
+priv fn flags(pairs: Vec<(str, Option<str>)>) -> Map<str, Option<str>> {
+    let out: Map<str, Option<str>> = Map.new()
+    for (k, v) in pairs { out.insert(k.clone(), v.clone()) }
+    out
+}
+
+/// Runs `body` with the real path of a new folder, and removes the folder afterwards.
+@inline
+priv fn with_folder(body: |str| -> () from { body } fails E) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, E } {
+    let dir = std.r#test.TempDir.with_prefix("claude-agents-")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let folder = std.sys.Fs.resolve(std.r#test.TempDir.path(dir))?
+    body(folder)?
+}
+
+/// Writes a file that can be run, and gives its path back.
+priv fn write_program(path: str, text: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o755)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+    path.clone()
+}
+
+/// A shell script that stands in for the CLI. It finds its folder in `$D`.
+priv fn fake_cli(folder: str, script: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_program("$folder/claude", "#!/bin/sh\nPATH=/usr/bin:/bin\nD='$folder'\n$script\n")?
+}
+
+/// Records what the CLI writes to standard error.
+priv layer StderrLines: Callbacks, StderrControl {
+    let lines: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+    fn stderr(line: str) { std.sync.Shared.with_mutex(lines, { mut l => l.push(line.clone()) }) }
+    fn stderr_lines() -> Vec<str> { std.sync.Shared.with_mutex(lines, { mut l => l.clone() }) }
+}
+
+priv shareable service StderrControl { fn stderr_lines() -> Vec<str>; }
+
+/// Everything the CLI sends until it ends.
+priv fn frames_of(options: Options) -> Vec<std.json.Value> needs { Transport } fails { Error } {
+    let link = Transport.connect(options, Map.new())?
+    defer Transport.close(move link)
+    read_to_end(mut link)?
+}
+
+priv fn read_to_end(mut link: Link) -> Vec<std.json.Value> needs { Transport } fails { Error } {
+    let out: Vec<std.json.Value> = []
+    loop {
+        match Transport.receive(mut link, 200_000_000)? {
+            .Message(v) => out.push(v.clone()),
+            .Quiet => {},
+            .Ended => return out,
+        }
+    }
+}
+
+/// An environment with only these variables.
+priv fn only_env(pairs: Vec<(str, str)>) -> std.sys.EnvMap { (try std.sys.EnvMap.from(pairs)).ok() ?? std.sys.EnvMap.empty() }

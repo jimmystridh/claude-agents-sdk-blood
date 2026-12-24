@@ -1,0 +1,143 @@
+namespace claude_agents
+
+/// The request that opens a session: what the CLI has to know about the caller's side.
+priv fn initialize_request(options: Options) -> std.json.Value {
+    let out = std.json.object()
+    out.push("subtype", json_str("initialize"))
+    out.push("hooks", hooks_config(options))
+    if options.agents is .Some(agents) && !agents.is_empty() {
+        let defined = std.json.object()
+        agents.for_each({ name, agent => defined.push(name, agent.to_json()) })
+        out.push("agents", defined.finish())
+    }
+    match options.system_prompt {
+        .Some(.ClaudeCode { exclude_dynamic_sections, snapshot, .. }) => {
+            push_bool_if(mut out, "excludeDynamicSections", exclude_dynamic_sections)
+            push_bool_if(mut out, "systemPromptSnapshot", snapshot)
+        },
+        .Some(.Custom { snapshot, .. }) => push_bool_if(mut out, "systemPromptSnapshot", snapshot),
+        _ => {},
+    }
+    // Every skill is what the CLI does anyway.
+    if options.skills is .Some(.Only(names)) { out.push("skills", json_strs(names)) }
+    if options.forward_subagent_text { out.push("forwardSubagentText", json_bool(true)) }
+    if options.ask_when_auto_mode_cannot_check { out.push("askWhenAutoModeCannotCheck", json_bool(true)) }
+    out.finish()
+}
+
+/// The hooks by event, each known to the CLI by an id. `hook_names` gives them in the same order.
+priv fn hooks_config(options: Options) -> std.json.Value {
+    let events = std.json.object()
+    let used = false
+    let next: u64 = 0
+    options.hooks.for_each({ event, matchers => {
+        if !matchers.is_empty() {
+            used = true
+            let list: Vec<std.json.Value> = []
+            for matcher in matchers {
+                let ids: Vec<str> = []
+                for _ in matcher.hooks {
+                    ids.push("hook_$next")
+                    next += 1
+                }
+                list.push(matcher_config(matcher, ids))
+            }
+            events.push(event, json_list(list))
+        }
+    } })
+    if used { events.finish() } else { .Null }
+}
+
+priv fn matcher_config(matcher: HookMatcher, ids: Vec<str>) -> std.json.Value {
+    let out = std.json.object()
+    out.push("matcher", if matcher.matcher is .Some(m) { json_str(m) } else { .Null })
+    out.push("hookCallbackIds", json_strs(ids))
+    if matcher.timeout is .Some(seconds) { out.push("timeout", std.json.Value.from_f64(seconds)) }
+    match matcher.on_failure {
+        .Some(.Continue) => out.push("onFailure", json_str("continue")),
+        .Some(.Block) => out.push("onFailure", json_str("block")),
+        .None => {},
+    }
+    out.finish()
+}
+
+/// The name of each hook, at the number in its id.
+priv fn hook_names(options: Options) -> Vec<str> {
+    let names: Vec<str> = []
+    options.hooks.for_each({ _event, matchers => {
+        for matcher in matchers { for name in matcher.hooks { names.push(name.clone()) } }
+    } })
+    names
+}
+
+priv fn blocks_on_failure(options: Options) -> bool {
+    let blocks = false
+    options.hooks.for_each({ _event, matchers => {
+        for matcher in matchers { if matcher.on_failure is .Some(.Block) { blocks = true } }
+    } })
+    blocks
+}
+
+/// Refuses a session in which a hook that has to block when it fails would not. A CLI too old for
+/// that drops the field and answers normally, and one that was already running registers no hooks.
+priv fn check_hooks_block(options: Options, server_info: std.json.Value) fails { Error } {
+    if !blocks_on_failure(options) { return }
+    if !json_truthy(json_field(server_info, "hook_on_failure_supported") ?? .Null) {
+        fail .Connection {
+            message: "The process answering initialize does not honor on_failure on hook matchers, so a hook that fails would not block. Update Claude Code if it is old, or remove on_failure=\"block\" from your hooks.",
+        }
+    }
+    if json_bool_field(server_info, "hooks_applied") == .Some(false) {
+        fail .Connection {
+            message: "This session was already running and did not register your hooks, so a hook set to on_failure=\"block\" would never run. Start a new session, or remove on_failure=\"block\" from your hooks.",
+        }
+    }
+}
+
+priv fn control_request_line(id: str, request: std.json.Value) -> str {
+    let out = std.json.object()
+    out.push("type", json_str("control_request"))
+    out.push("request_id", json_str(id))
+    out.push("request", request)
+    out.finish().encode()
+}
+
+priv fn control_reply_line(id: str, reply: Result<std.json.Value, str>) -> str {
+    let response = std.json.object()
+    match reply {
+        .Ok(data) => {
+            response.push("subtype", json_str("success"))
+            response.push("request_id", json_str(id))
+            response.push("response", data)
+        },
+        .Err(message) => {
+            response.push("subtype", json_str("error"))
+            response.push("request_id", json_str(id))
+            response.push("error", json_str(message))
+        },
+    }
+    let out = std.json.object()
+    out.push("type", json_str("control_response"))
+    out.push("response", response.finish())
+    out.finish().encode()
+}
+
+/// A request with only text fields.
+priv fn request_of(subtype: str, fields: Vec<(str, str)> = []) -> std.json.Value {
+    let out = std.json.object()
+    out.push("subtype", json_str(subtype))
+    for (key, value) in fields { out.push(key, json_str(value)) }
+    out.finish()
+}
+
+priv fn user_message(text: str, session_id: str) -> std.json.Value {
+    let message = std.json.object()
+    message.push("role", json_str("user"))
+    message.push("content", json_str(text))
+    let out = std.json.object()
+    out.push("type", json_str("user"))
+    out.push("message", message.finish())
+    out.push("parent_tool_use_id", .Null)
+    out.push("session_id", json_str(session_id))
+    out.finish()
+}

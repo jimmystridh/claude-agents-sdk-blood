@@ -1,0 +1,219 @@
+namespace claude_agents
+
+priv const IMPORTED: str = "550e8400-e29b-41d4-a716-446655440000"
+
+/// Entry number `i` as a line.
+priv fn import_line(i: u64) -> str { "{\"type\": \"user\", \"uuid\": \"u$i\", \"timestamp\": \"2026-01-01T00:00:${if i < 10 { "0" } else { "" }}${i}Z\"}" }
+
+priv fn import_entries(from: u64, to: u64) -> Vec<std.json.Value> { objects_in(std.text.join([import_line(i) for i in from..to], "\n")) }
+
+/// A project with the session on disk, and the store's key for it.
+priv struct ImportCase { home: Home, path: str, folder: str, key: SessionKey }
+
+/// Writes the session with these lines, and gives what the tests need to import it.
+priv fn import_case(home: Home, lines: Vec<str>) -> ImportCase needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (path, folder) = new_project(home, "project")?
+    let _ = write_session(folder, IMPORTED, lines)?
+    let key = SessionKey { project_key: project_key(.Some(path.clone())), session_id: IMPORTED.clone() }
+    ImportCase { home: home.clone(), path, folder, key }
+}
+
+priv fn ImportCase.write_agent(c: ImportCase, name: str, lines: Vec<str>, about: str = "") needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = "${c.folder}/$IMPORTED/subagents/$name"
+    std.sys.Fs.make_dir_all(std.path.parent(file) ?? ".")?
+    std.sys.write_text("$file.jsonl", "${std.text.join(lines, "\n")}\n")?
+    if !about.is_empty() { std.sys.write_text("$file.meta.json", about)? }
+}
+
+/// The key of a subagent of this session.
+priv fn ImportCase.agent(c: ImportCase, subpath: str) -> SessionKey { SessionKey { project_key: c.key.project_key.clone(), session_id: IMPORTED.clone(), subpath: .Some(subpath.clone()) } }
+
+priv fn ImportCase.import(c: ImportCase, include_subagents: bool = true) needs { SessionStore, std.sys.Fs } fails { Error } {
+    provide { std.sys.Env.Fixed(home_env(c.home)), Worktrees.Off } { import_session(IMPORTED, .Some(c.path.clone()), include_subagents)? }
+}
+
+/// Every `append` to the store behind it.
+priv layer CountedAppends: SessionStore, AppendWatch needs { SessionStore } {
+    let seen: std.sync.Shared<std.sync.Mutex<Vec<Appended>>> = std.sync.Shared.new_mutex<Vec<Appended>>([])
+    fn append(key: SessionKey, entries: Vec<std.json.Value>) fails { SessionStore.Error } {
+        std.sync.Shared.with_mutex(seen, { mut all => all.push(Appended { key: key.clone(), entries: entries.clone() }) })
+        SessionStore.append(key, entries)?
+    }
+    fn load(key: SessionKey) -> Option<Vec<std.json.Value>> fails { SessionStore.Error } { SessionStore.load(key)? }
+    fn appended() -> Vec<Appended> { std.sync.Shared.with_mutex(seen, { mut all => all.clone() }) }
+}
+
+priv struct Appended { key: SessionKey, entries: Vec<std.json.Value> }
+
+priv shareable service AppendWatch { fn appended() -> Vec<Appended>; }
+
+test "session_import: test_imports_main_transcript" {
+    provide { IsolatedStore } { with_home { home =>
+        let c = import_case(home, [import_line(i) for i in 0..7])?
+        c.import()?
+        assert SessionStore.MemoryControl.entries(c.key) == import_entries(0, 7)
+    }? }
+}
+
+test "session_import: test_batching_calls_append_per_chunk" {
+    provide { IsolatedStore } { with_home { home =>
+        let c = import_case(home, [import_line(i) for i in 0..5])?
+        provide { CountedAppends, std.sys.Env.Fixed(home_env(home)), Worktrees.Off } {
+            import_session(IMPORTED, .Some(c.path.clone()), true, 2)?
+            let calls = AppendWatch.appended()
+            assert calls.len() == 3
+            for call in calls { assert call.key == c.key }
+            assert calls[0].entries == import_entries(0, 2)
+            assert calls[1].entries == import_entries(2, 4)
+            assert calls[2].entries == import_entries(4, 5)
+        }
+        assert SessionStore.MemoryControl.entries(c.key) == import_entries(0, 5)
+    }? }
+}
+
+test "session_import: test_skips_blank_lines" {
+    provide { IsolatedStore } { with_home { home =>
+        let c = import_case(home, [import_line(0), "", import_line(1)])?
+        c.import()?
+        assert SessionStore.MemoryControl.entries(c.key) == import_entries(0, 2)
+    }? }
+}
+
+test "session_import: test_nonpositive_batch_size_uses_default" {
+    provide { IsolatedStore } { with_home { home =>
+        let c = import_case(home, [import_line(i) for i in 0..3])?
+        provide { CountedAppends, std.sys.Env.Fixed(home_env(home)), Worktrees.Off } {
+            import_session(IMPORTED, .Some(c.path.clone()), true, 0)?
+            assert AppendWatch.appended().len() == 1
+        }
+        assert SessionStore.MemoryControl.entries(c.key) == import_entries(0, 3)
+    }? }
+}
+
+test "a batch is also full at a mebibyte of text" {
+    provide { IsolatedStore } { with_home { home =>
+        let long = "{\"type\": \"user\", \"text\": \"${"x".repeat(600_000)}\"}"
+        let c = import_case(home, [long.clone(), long.clone(), long])?
+        provide { CountedAppends, std.sys.Env.Fixed(home_env(home)), Worktrees.Off } {
+            import_session(IMPORTED, .Some(c.path.clone()))?
+            assert [call.entries.len() for call in AppendWatch.appended()] == [2, 1]
+        }
+    }? }
+}
+
+test "an import stops at a line that is not JSON" {
+    provide { IsolatedStore } { with_home { home =>
+        let c = import_case(home, [import_line(0), "{\"type\": "])?
+        let imported = try c.import()
+        assert imported is .Err(.JsonDecode { .. })
+    }? }
+}
+
+test "session_import: test_imports_subagent_transcripts_with_subpath" {
+    provide { IsolatedStore } { with_home { home =>
+        let c = import_case(home, [import_line(0)])?
+        c.write_agent("agent-abc", [import_line(10), import_line(11)])?
+        c.import()?
+        assert SessionStore.MemoryControl.entries(c.agent("subagents/agent-abc")) == import_entries(10, 12)
+        assert SessionStore.list_subkeys(c.key)? == ["subagents/agent-abc"]
+    }? }
+}
+
+test "session_import: test_imports_nested_subagent_transcripts" {
+    provide { IsolatedStore } { with_home { home =>
+        let c = import_case(home, [import_line(0)])?
+        c.write_agent("workflows/run-1/agent-def", [import_line(20)])?
+        c.import()?
+        assert SessionStore.MemoryControl.entries(c.agent("subagents/workflows/run-1/agent-def")) == import_entries(20, 21)
+    }? }
+}
+
+test "session_import: test_imports_meta_json_sidecar_as_agent_metadata" {
+    provide { IsolatedStore } { with_home { home =>
+        let c = import_case(home, [import_line(0)])?
+        c.write_agent("agent-abc", [import_line(10)], "{\"agentType\": \"coder\", \"worktreePath\": \"/tmp/wt\"}")?
+        c.import()?
+        let stored = SessionStore.MemoryControl.entries(c.agent("subagents/agent-abc"))
+        assert stored.len() == 2
+        assert stored[0] == import_entries(10, 11)[0]
+        assert same_json(stored[1], "{\"type\": \"agent_metadata\", \"agentType\": \"coder\", \"worktreePath\": \"/tmp/wt\"}")?
+    }? }
+}
+
+test "session_import: test_meta_json_type_key_cannot_shadow_agent_metadata_marker" {
+    provide { IsolatedStore } { with_home { home =>
+        let c = import_case(home, [import_line(0)])?
+        c.write_agent("agent-abc", [import_line(10)], "{\"type\": \"something-else\", \"toolUseId\": \"toolu_1\"}")?
+        c.import()?
+        assert same_json(SessionStore.MemoryControl.entries(c.agent("subagents/agent-abc"))[1], "{\"type\": \"agent_metadata\", \"toolUseId\": \"toolu_1\"}")?
+    }? }
+}
+
+test "session_import: test_unusable_meta_json_sidecar_is_treated_as_absent" {
+    for about in ["not json {", "[1, 2]", "42"] {
+        provide { IsolatedStore } { with_home { home =>
+            let c = import_case(home, [import_line(0)])?
+            c.write_agent("agent-abc", [import_line(10)], about)?
+            c.import()?
+            assert SessionStore.MemoryControl.entries(c.agent("subagents/agent-abc")) == import_entries(10, 11)
+        }? }
+    }
+}
+
+test "session_import: test_include_subagents_false_skips_subagents" {
+    provide { IsolatedStore } { with_home { home =>
+        let c = import_case(home, [import_line(0)])?
+        c.write_agent("agent-abc", [import_line(10)])?
+        c.import(false)?
+        assert SessionStore.list_subkeys(c.key)?.is_empty()
+    }? }
+}
+
+test "session_import: test_no_subagents_dir_is_noop" {
+    provide { IsolatedStore } { with_home { home =>
+        let c = import_case(home, [import_line(0)])?
+        c.import()?
+        assert SessionStore.MemoryControl.entries(c.key) == import_entries(0, 1)
+    }? }
+}
+
+test "session_import: test_invalid_uuid_raises" {
+    provide { IsolatedStore, Worktrees.Off } {
+        let imported = try import_session("../../etc/passwd")
+        assert imported is .Err(.Invalid { message }) && message.contains("Invalid session_id")
+    }
+}
+
+test "session_import: test_session_not_found_raises" {
+    provide { IsolatedStore } { with_home { home =>
+        let (path, _) = new_project(home, "project")?
+        provide { std.sys.Env.Fixed(home_env(home)), Worktrees.Off } {
+            let imported = try import_session(IMPORTED, .Some(path))
+            assert is_missing(imported)
+            assert text_of_failure(imported).contains("not found")
+        }
+    }? }
+}
+
+test "session_import: test_subpath_matches_file_path_to_session_key" {
+    provide { IsolatedStore } { with_home { home =>
+        let c = import_case(home, [import_line(0)])?
+        c.write_agent("agent-xyz", [import_line(1)])?
+        c.import()?
+        let projects = std.path.parent(c.folder) ?? ""
+        let main = session_key_of("${c.folder}/$IMPORTED.jsonl", projects)
+        let agent = session_key_of("${c.folder}/$IMPORTED/subagents/agent-xyz.jsonl", projects)
+        assert main.is_some() && agent.is_some()
+        if main is .Some(key) { assert SessionStore.MemoryControl.entries(key) == import_entries(0, 1) }
+        if agent is .Some(key) { assert SessionStore.MemoryControl.entries(key) == import_entries(1, 2) }
+    }? }
+}
+
+test "session_import: test_directory_none_keys_from_resolved_path_not_cwd" {
+    provide { IsolatedStore } { with_home { home =>
+        let c = import_case(home, [import_line(0)])?
+        assert project_key() != c.key.project_key
+        provide { std.sys.Env.Fixed(home_env(home)), Worktrees.Off } { import_session(IMPORTED)? }
+        assert SessionStore.MemoryControl.entries(c.key) == import_entries(0, 1)
+    }? }
+}

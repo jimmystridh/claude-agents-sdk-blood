@@ -1,0 +1,42 @@
+namespace claude_agents
+
+/// What fills the context window, as `/context` shows it.
+@derive(Eq)
+pub struct ContextUsage {
+    pub categories: Vec<ContextUsage.Category>
+    pub total_tokens: i64
+    /// How many tokens fit before compaction starts, which can be fewer than `raw_max_tokens`.
+    pub max_tokens: i64
+    /// The model's own limit.
+    pub raw_max_tokens: i64
+    /// 0 to 100.
+    pub percentage: f64
+    pub model: str
+    pub is_auto_compact_enabled: bool
+    pub auto_compact_threshold: Option<i64>
+    /// Everything the CLI sent, such as `memoryFiles`, `mcpTools`, `agents` and `gridRows`.
+    pub data: std.json.Value
+}
+
+/// A share of the window, such as the system prompt, the tools or the messages.
+@derive(Eq)
+pub struct ContextUsage.Category { pub name: str, pub tokens: i64, pub color: str, pub is_deferred: Option<bool> }
+
+pub fn ContextUsage.from_json(v: std.json.Value) -> ContextUsage {
+    ContextUsage {
+        categories: [ContextUsage.Category {
+            name: text_at(c, "name"),
+            tokens: json_i64_field(c, "tokens") ?? 0,
+            color: text_at(c, "color"),
+            is_deferred: json_bool_field(c, "isDeferred"),
+        } for c in json_items(json_field(v, "categories") ?? .Null)],
+        total_tokens: json_i64_field(v, "totalTokens") ?? 0,
+        max_tokens: json_i64_field(v, "maxTokens") ?? 0,
+        raw_max_tokens: json_i64_field(v, "rawMaxTokens") ?? 0,
+        percentage: json_f64_field(v, "percentage") ?? 0.0,
+        model: text_at(v, "model"),
+        is_auto_compact_enabled: json_bool_field(v, "isAutoCompactEnabled") ?? false,
+        auto_compact_threshold: json_i64_field(v, "autoCompactThreshold"),
+        data: v.clone(),
+    }
+}

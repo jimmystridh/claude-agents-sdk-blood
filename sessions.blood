@@ -1,0 +1,169 @@
+namespace claude_agents
+
+/// The sessions on this computer, newest first: those of `directory` and of the other worktrees of
+/// its repository, or of every project. A `limit` of 0 is none.
+pub fn list_sessions(directory: Option<str> = .None, limit: Option<u64> = .None, offset: u64 = 0, include_worktrees: bool = true) -> Vec<SessionInfo> needs { std.sys.Fs, std.sys.Env, Worktrees } {
+    let projects = projects_dir(current_environment())
+    let wanted = directory ?? ""
+    let found: Vec<SessionInfo> = []
+    if wanted.is_empty() {
+        for name in names_in(projects) { found.append_cloned(sessions_in(std.path.join(projects, name), .None)) }
+    } else {
+        let own = canonical_path(wanted)
+        let paths: Vec<str> = [own.clone()]
+        let trees: Vec<str> = if include_worktrees { Worktrees.list(own) } else { [] }
+        if trees.len() > 1 { paths.append_cloned(trees) }
+        let seen: Set<str> = Set.new()
+        for path in paths {
+            let .Some(folder) = find_project_dir(projects, path) else { continue }
+            if seen.insert(folded_name(folder)) { found.append_cloned(sessions_in(folder, .Some(path.clone()))) }
+        }
+    }
+    page_of(newest_first(newest_of_each(found)), limit, offset)
+}
+
+priv fn sessions_in(folder: str, project_path: Option<str>) -> Vec<SessionInfo> needs { std.sys.Fs } {
+    let out: Vec<SessionInfo> = []
+    for name in names_in(folder) {
+        if !name.ends_with(".jsonl") { continue }
+        let session_id = name[0..name.len() - 6].clone()
+        if !is_uuid(session_id) { continue }
+        if read_ends(std.path.join(folder, name)) is .Some(ends) && session_info_from(session_id, ends, project_path) is .Some(info) { out.push(info.clone()) }
+    }
+    out
+}
+
+/// One entry for each session, the newest when it is in several folders.
+priv fn newest_of_each(sessions: Vec<SessionInfo>) -> Vec<SessionInfo> {
+    let out: Vec<SessionInfo> = []
+    let places: Map<str, u64> = Map.new()
+    for s in sessions {
+        if places.lookup(s.session_id) is .Some(place) {
+            if s.last_modified > out[place].last_modified { out[place] = s.clone() }
+        } else {
+            places.insert(s.session_id.clone(), out.len())
+            out.push(s.clone())
+        }
+    }
+    out
+}
+
+priv fn newest_first(sessions: Vec<SessionInfo>) -> Vec<SessionInfo> {
+    let out = sessions.clone()
+    out.sort_by({ a, b => b.last_modified.cmp(a.last_modified) })
+    out
+}
+
+priv fn page_of<T: std.Clone>(items: Vec<T>, limit: Option<u64>, offset: u64) -> Vec<T> {
+    let start = std.num.min(offset, items.len())
+    let most = limit ?? 0
+    let end = if most == 0 { items.len() } else { std.num.min(start.saturating_add(most), items.len()) }
+    items.slice(start, end)
+}
+
+/// What `list_sessions` says about one session. `.None` when it isn't there, belongs to a subagent
+/// or has nothing to show.
+pub fn session_info(session_id: str, directory: Option<str> = .None) -> Option<SessionInfo> needs { std.sys.Fs, std.sys.Env, Worktrees } {
+    if !is_uuid(session_id) { return .None }
+    let found: Option<Option<SessionInfo>> = in_projects(directory) { folder, path =>
+        if read_ends(std.path.join(folder, "$session_id.jsonl")) is .Some(ends) { .Some(session_info_from(session_id, ends, path)) } else { .None }
+    }
+    if found is .Some(info) { info.clone() } else { .None }
+}
+
+/// The conversation of a session, oldest message first. Of what was tried and undone, only the last
+/// try is in it.
+pub fn session_messages(session_id: str, directory: Option<str> = .None, limit: Option<u64> = .None, offset: u64 = 0) -> Vec<SessionMessage> needs { std.sys.Fs, std.sys.Env, Worktrees } {
+    if !is_uuid(session_id) { return [] }
+    let .Some(file) = find_session_file(session_id, directory) else { return [] }
+    messages_of(objects_in(read_transcript(file)), limit, offset)
+}
+
+priv fn read_transcript(file: str) -> str needs { std.sys.Fs } {
+    let read = try std.sys.Fs.read(file)
+    if read is .Ok(bytes) { std.text.from_utf8_lossy(bytes) } else { "" }
+}
+
+priv fn messages_of(entries: Vec<std.json.Value>, limit: Option<u64>, offset: u64) -> Vec<SessionMessage> {
+    let t = transcript_of(entries)
+    let shown: Vec<SessionMessage> = []
+    for at in Transcript.conversation(t) {
+        if Transcript.is_message(t, at) && !Transcript.says(t, at, "isMeta") && !Transcript.says(t, at, "isSidechain") && !Transcript.says(t, at, "teamName") {
+            shown.push(session_message(t.entries[at], AgentOrigin {}))
+        }
+    }
+    page_of(shown, limit, offset)
+}
+
+/// Where a subagent comes from.
+@derive(Eq)
+priv struct AgentOrigin { tool_use_id: Option<str> = .None, agent_id: Option<str> = .None }
+
+pub fn AgentOrigin.from_metadata(metadata: std.json.Value) -> AgentOrigin { AgentOrigin { tool_use_id: json_str_field(metadata, "toolUseId"), agent_id: json_str_field(metadata, "parentAgentId") } }
+
+priv fn session_message(entry: std.json.Value, origin: AgentOrigin) -> SessionMessage {
+    SessionMessage {
+        kind: if json_str_field(entry, "type") == .Some("user") { .User } else { .Assistant },
+        uuid: json_str_field(entry, "uuid") ?? "",
+        session_id: json_str_field(entry, "sessionId") ?? "",
+        message: json_field(entry, "message") ?? .Null,
+        parent_tool_use_id: origin.tool_use_id.clone(),
+        parent_agent_id: origin.agent_id.clone(),
+    }
+}
+
+priv fn subagent_messages_of(entries: Vec<std.json.Value>, origin: AgentOrigin, limit: Option<u64>, offset: u64) -> Vec<SessionMessage> {
+    let t = transcript_of(entries)
+    let messages: Vec<SessionMessage> = [session_message(t.entries[at], origin) for at in Transcript.subagent_conversation(t) if Transcript.is_message(t, at)]
+    page_of(messages, limit, offset)
+}
+
+/// The ids of the subagents a session started.
+pub fn list_subagents(session_id: str, directory: Option<str> = .None) -> Vec<str> needs { std.sys.Fs, std.sys.Env, Worktrees } { [id.clone() for (id, _) in agent_files(session_id, directory)] }
+
+/// The conversation of a subagent, oldest message first.
+pub fn subagent_messages(session_id: str, agent_id: str, directory: Option<str> = .None, limit: Option<u64> = .None, offset: u64 = 0) -> Vec<SessionMessage> needs { std.sys.Fs, std.sys.Env, Worktrees } {
+    if agent_id.is_empty() { return [] }
+    for (id, file) in agent_files(session_id, directory) {
+        if id != agent_id { continue }
+        let origin = AgentOrigin.from_metadata(read_agent_metadata(file) ?? .Null)
+        return subagent_messages_of(objects_in(read_transcript(file)), origin, limit, offset)
+    }
+    []
+}
+
+/// The transcripts of a session's subagents, each with the subagent's id.
+priv fn agent_files(session_id: str, directory: Option<str>) -> Vec<(str, str)> needs { std.sys.Fs, std.sys.Env, Worktrees } {
+    if !is_uuid(session_id) { return [] }
+    let .Some(file) = find_session_file(session_id, directory) else { return [] }
+    let out: Vec<(str, str)> = []
+    for path in jsonl_files(std.path.join(without_jsonl(file), "subagents")) {
+        let name = std.path.file_name_in(std.path.host_flavor(), path) ?? ""
+        if name.starts_with("agent-") { out.push((without_jsonl(name)[6..name.len() - 6].clone(), path.clone())) }
+    }
+    out
+}
+
+priv fn without_jsonl(path: str) -> str { path[0..path.len() - ".jsonl".len()].clone() }
+
+/// The `.jsonl` files in a folder and those below it, by name.
+priv fn jsonl_files(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for name in names_in(folder) {
+        let path = std.path.join(folder, name)
+        if is_folder(path) { out.append_cloned(jsonl_files(path)) } else if name.ends_with(".jsonl") && is_file(path) { out.push(path) }
+    }
+    out
+}
+
+priv fn agent_metadata_file(transcript: str) -> str { "${without_jsonl(transcript)}.meta.json" }
+
+/// What the CLI noted about the subagent with this transcript, if it can be read.
+priv fn read_agent_metadata(transcript: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let read = try std.sys.Fs.read(agent_metadata_file(transcript))
+    if read is .Ok(bytes) {
+        let parsed = try std.json.Value.parse(std.text.from_utf8_lossy(bytes))
+        if parsed is .Ok(v) && v.is_object() { return .Some(v.clone()) }
+    }
+    .None
+}

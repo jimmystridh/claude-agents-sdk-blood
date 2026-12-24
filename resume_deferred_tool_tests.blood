@@ -1,0 +1,215 @@
+namespace claude_agents
+
+// A session resumed at a deferred tool call: the CLI runs the call again without a prompt, and may
+// ask a hook about it. Input has to stay open until then.
+
+priv const DEFERRED: str = r#"{"commands":[],"resumes_deferred_tool":true}"#
+priv const NOT_DEFERRED: str = r#"{"commands":[]}"#
+priv const RUNNING_AT_CONNECT: str = r#"{"commands":[],"session_state":"running"}"#
+
+priv fn turn_end(stop_reason: str) -> Step {
+    let deferred = if stop_reason == "tool_deferred" { r#","deferred_tool_use":{"id":"toolu_deferred","name":"Write","input":{}}"# } else { "" }
+    .Say(r#"{"type":"result","subtype":"success","duration_ms":1,"duration_api_ms":1,"is_error":false,"num_turns":1,"session_id":"session","stop_reason":"REASON"MORE}"#.replace("REASON", stop_reason).replace("MORE", deferred))
+}
+
+priv const DEFERRED_HOOK: str = r#"{"subtype":"hook_callback","callback_id":"hook_0","input":{"hook_event_name":"PreToolUse"},"tool_use_id":"toolu_deferred"}"#
+priv const DEFERRED_PERMISSION: str = r#"{"subtype":"can_use_tool","tool_name":"Write","input":{},"tool_use_id":"toolu_deferred"}"#
+priv const DEFERRED_MCP: str = r#"{"subtype":"mcp_message","server_name":"tools","message":{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}}"#
+
+/// The CLI runs the call again: after a while it asks this, waits for the answer and ends the turn.
+priv fn deferred_call(request: str) -> Vec<Step> {
+    [.Pause(100), .Say(r#"{"type":"control_request","request_id":"deferred-call","request":REQUEST}"#.replace("REQUEST", request)), .Await(r#""subtype":"success","request_id":"deferred-call""#), turn_end("end_turn")]
+}
+
+priv fn resuming(options: Options) -> Options { Options { resume: .Some("session"), ..options.clone() } }
+
+priv fn stop_reasons(messages: Vec<Message>) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in messages { if m is .Result(r) { out.push(r.stop_reason.clone() ?? "") } }
+    out
+}
+
+/// Resumes with these prompts, reads to the end, and gives the stop reasons and how many steps the
+/// CLI had played when its input closed.
+priv fn resume_with(prompts: Vec<std.json.Value>, info: str, steps: Vec<Step>, options: Options) -> (Vec<str>, Option<u64>) needs { std.sys.Host, std.tasks.Tasks } fails { Error } {
+    let script = steps.clone()
+    script.push(.AwaitEnd)
+    let messages: Vec<Message> = []
+    let closed_after: Option<u64> = .None
+    provide { std.Log.Null, NotingCallbacks, KeptNotes, std.sys.Clock.Test } {
+        provide { SessionStore.Memory, ScriptedCli(move script, answer_text(info)) } {
+            query_messages(prompts, resuming(options)) { mut run => { while run.receive()? is .Some(message) { messages.push(message) } } }?
+            closed_after = played_at_close()
+        }
+    }
+    (stop_reasons(messages), closed_after)
+}
+
+test "resume_deferred_tool: test_input_stays_open_until_the_deferred_call_has_run" {
+    let by_field = deferred_call(DEFERRED_HOOK)
+    let by_state = in_order([running(), by_field.clone(), idle()])
+    let asking = in_order([[session_state("requires_action")], by_field.clone(), idle()])
+    let cases: Vec<(str, Vec<Step>, u64)> = [
+        (DEFERRED.clone(), by_field.clone(), 4),
+        (RUNNING_AT_CONNECT.clone(), by_state, 6),
+        (r#"{"commands":[],"session_state":"requires_action"}"#, asking, 6),
+        (RUNNING_AT_CONNECT.clone(), by_field.clone(), 4),
+    ]
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for (info, steps, last) in cases {
+            let (reasons, closed_after) = resume_with([], info, steps, with_hook())?
+            assert reasons == ["end_turn"]
+            assert closed_after == .Some(last)
+        }
+    }
+    // The only sign is a state the client reads before the prompts end.
+    let seen_first = in_order([running(), [.Await("set_model"), answered()], by_field, idle(), [.AwaitEnd]])
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.Log.Null, NotingCallbacks, KeptNotes, std.sys.Clock.Test } {
+            provide { SessionStore.Memory, ScriptedCli(move seen_first, answer_text(NOT_DEFERRED)) } {
+                with_client(resuming(with_hook())) { mut client => {
+                    client.set_model(.None)?
+                    client.end_input()
+                    let messages: Vec<Message> = []
+                    while client.receive()? is .Some(message) { messages.push(message) }
+                    assert stop_reasons(messages) == ["end_turn"]
+                } }?
+                assert played_at_close() == .Some(8)
+            }
+        }
+    }
+}
+
+test "resume_deferred_tool: test_client_keeps_input_open_until_the_deferred_call_has_run" {
+    let call = deferred_call(DEFERRED_HOOK)
+    let cases: Vec<(str, Vec<Step>, u64)> = [(DEFERRED.clone(), call.clone(), 4), (RUNNING_AT_CONNECT.clone(), in_order([running(), call.clone()]), 5)]
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for (info, steps, answered_at) in cases {
+            let script = steps.clone()
+            provide { std.Log.Null, NotingCallbacks, KeptNotes, std.sys.Clock.Test } {
+                provide { SessionStore.Memory, ScriptedCli(move script, answer_text(info)) } {
+                    with_client(resuming(with_hook())) { mut client => {
+                        client.end_input()
+                        assert stop_reasons(read_answer(mut client)?) == ["end_turn"]
+                    } }?
+                    let closed_after = played_at_close()
+                    assert closed_after.is_none() || closed_after == .Some(answered_at)
+                }
+            }
+        }
+    }
+}
+
+test "resume_deferred_tool: test_hooks_can_use_tool_and_sdk_mcp_each_keep_it_open" {
+    let servers: Map<str, McpServerConfig> = Map.new()
+    servers.insert("tools", .Sdk(SdkMcpServer { name: "tools" }))
+    let cases: Vec<(Options, str)> = [
+        (with_hook(), DEFERRED_HOOK.clone()),
+        (Options { can_use_tool: true }, DEFERRED_PERMISSION.clone()),
+        (Options { mcp_servers: .Named(servers) }, DEFERRED_MCP.clone()),
+    ]
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for (options, request) in cases {
+            let (reasons, closed_after) = resume_with([], DEFERRED, deferred_call(request), options)?
+            assert reasons == ["end_turn"]
+            assert closed_after == .Some(4)
+        }
+    }
+}
+
+test "resume_deferred_tool: test_without_a_sign_of_a_run_input_closes_at_once" {
+    let none: Vec<Step> = []
+    let cases: Vec<(str, Vec<Step>)> = [
+        (NOT_DEFERRED.clone(), none.clone()),
+        (r#"{"commands":[],"resumes_deferred_tool":false}"#, none.clone()),
+        (r#"{"commands":[],"resumes_deferred_tool":"true"}"#, none.clone()),
+        (r#"{"commands":[],"session_state":"idle"}"#, none.clone()),
+        (NOT_DEFERRED.clone(), idle()),
+        (r#"{"commands":[],"session_state":"unknown"}"#, none.clone()),
+    ]
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for (info, first) in cases {
+            let (reasons, closed_after) = resume_with([], info, in_order([first.clone(), [.Pause(100), .AwaitEnd, turn_end("tool_deferred")]]), with_hook())?
+            assert reasons == ["tool_deferred"]
+            assert closed_after == .Some(0)
+        }
+    }
+}
+
+test "resume_deferred_tool: test_without_hooks_can_use_tool_or_sdk_mcp_input_closes_at_once" {
+    let none: Vec<Step> = []
+    let cases: Vec<(str, Vec<Step>)> = [(DEFERRED.clone(), none), (RUNNING_AT_CONNECT.clone(), running())]
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for (info, first) in cases {
+            let (reasons, closed_after) = resume_with([], info, in_order([first.clone(), [.Pause(100), turn_end("end_turn")]]), Options {})?
+            assert reasons == ["end_turn"]
+            assert closed_after == .Some(0)
+        }
+    }
+}
+
+test "resume_deferred_tool: test_run_that_ended_before_the_stream_did_closes_input_then" {
+    let call = deferred_call(DEFERRED_HOOK)
+    let cases: Vec<(str, Vec<Step>, u64)> = [(DEFERRED.clone(), call.clone(), 4), (RUNNING_AT_CONNECT.clone(), in_order([running(), call.clone(), idle()]), 6)]
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for (info, steps, last) in cases {
+            let script = in_order([steps.clone(), [.AwaitEnd]])
+            provide { std.Log.Null, NotingCallbacks, KeptNotes, std.sys.Clock.Test } {
+                provide { SessionStore.Memory, ScriptedCli(move script, answer_text(info)) } {
+                    with_client(resuming(with_hook())) { mut client => {
+                        assert stop_reasons(read_answer(mut client)?) == ["end_turn"]
+                        assert ScriptControl.closed_at().is_none()
+                        client.end_input()
+                        while client.receive()? is .Some(_) {}
+                    } }?
+                    assert played_at_close() == .Some(last)
+                }
+            }
+        }
+    }
+}
+
+test "resume_deferred_tool: test_idle_with_no_result_ends_the_wait" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (reasons, closed_after) = resume_with([], RUNNING_AT_CONNECT, in_order([running(), [.Pause(100)], idle()]), with_hook())?
+        assert reasons.is_empty()
+        assert closed_after == .Some(3)
+    }
+}
+
+test "resume_deferred_tool: test_idle_read_before_the_stream_ended_closes_input_at_once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for info in [RUNNING_AT_CONNECT, DEFERRED] {
+            let script = in_order([running(), idle(), [.Await("set_model"), answered(), .AwaitEnd]])
+            provide { std.Log.Null, NotingCallbacks, KeptNotes, std.sys.Clock.Test } {
+                provide { SessionStore.Memory, ScriptedCli(move script, answer_text(info)) } {
+                    with_client(resuming(with_hook())) { mut client => {
+                        client.set_model(.None)?
+                        assert ScriptControl.closed_at().is_none()
+                        client.end_input()
+                        assert ScriptControl.closed_at().is_some()
+                        assert client.receive()?.is_none()
+                    } }?
+                }
+            }
+        }
+    }
+}
+
+test "resume_deferred_tool: test_input_stays_open_until_the_result" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for info in [DEFERRED, NOT_DEFERRED] {
+            let (reasons, closed_after) = resume_with([user_message("go on", "")], info, in_order([prompted(), deferred_call(DEFERRED_HOOK)]), with_hook())?
+            assert reasons == ["end_turn"]
+            assert closed_after == .Some(5)
+        }
+    }
+}
+
+test "resume_deferred_tool: test_idle_before_the_result_does_not_end_the_wait" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (reasons, closed_after) = resume_with([user_message("go on", "")], NOT_DEFERRED, in_order([prompted(), idle(), deferred_call(DEFERRED_HOOK)]), with_hook())?
+        assert reasons == ["end_turn"]
+        assert closed_after == .Some(6)
+    }
+}

@@ -1,0 +1,372 @@
+namespace claude_agents
+
+/// Text content block.
+@derive(Eq)
+pub struct TextBlock { pub text: str }
+
+/// Thinking content block.
+@derive(Eq)
+pub struct ThinkingBlock { pub thinking: str, pub signature: str }
+
+/// Tool use content block.
+@derive(Eq)
+pub struct ToolUseBlock { pub id: str, pub name: str, pub input: std.json.Value }
+
+/// Tool result content block. `content` is a string or a list of content objects.
+@derive(Eq)
+pub struct ToolResultBlock {
+    pub tool_use_id: str
+    pub content: Option<std.json.Value> = .None
+    pub is_error: Option<bool> = .None
+}
+
+/// A tool the API runs on the model's behalf, such as `advisor` or `web_search`. `name` says which;
+/// the caller never answers it.
+@derive(Eq)
+pub struct ServerToolUseBlock { pub id: str, pub name: str, pub input: std.json.Value }
+
+/// The result of a server-side tool. Its shape depends on the tool: look at `content["type"]`.
+@derive(Eq)
+pub struct ServerToolResultBlock { pub tool_use_id: str, pub content: std.json.Value }
+
+@derive(Eq)
+pub enum ContentBlock {
+    Text(TextBlock)
+    Thinking(ThinkingBlock)
+    ToolUse(ToolUseBlock)
+    ToolResult(ToolResultBlock)
+    ServerToolUse(ServerToolUseBlock)
+    ServerToolResult(ServerToolResultBlock)
+}
+
+/// Where a user-role message came from and, on a result, what started that turn.
+///
+/// `kind` is `human`, `channel`, `peer`, `task-notification`, `coordinator`, `unclassified`,
+/// `observer`, `auto-continuation`, `observer-activity` or something newer; read anything
+/// unrecognized as "not human". It does not say whether a result covers your prompt: match
+/// `ResultMessage.user_message_uuids` for that.
+@derive(Eq)
+pub struct MessageOrigin {
+    pub kind: str
+    /// Everything the CLI sent, including keys this version doesn't know.
+    pub data: std.json.Value
+}
+
+/// A text key of the origin, such as `from`, `name`, `body`, `server` or `subkind`.
+pub fn MessageOrigin.text(o: MessageOrigin, key: str) -> Option<str> { json_str_field(o.data, key) }
+
+@derive(Eq)
+pub struct UserMessage {
+    pub content: UserMessage.Content
+    pub uuid: Option<str> = .None
+    pub parent_tool_use_id: Option<str> = .None
+    /// The tool's own result as the CLI sent it: often an object, a list for MCP tools, text for
+    /// failed or denied calls.
+    pub tool_use_result: Option<std.json.Value> = .None
+    pub origin: Option<MessageOrigin> = .None
+}
+
+@derive(Eq)
+pub enum UserMessage.Content { Text(str), Blocks(Vec<ContentBlock>) }
+
+@derive(Eq)
+pub struct AssistantMessage {
+    pub content: Vec<ContentBlock>
+    pub model: str
+    pub parent_tool_use_id: Option<str> = .None
+    /// `authentication_failed`, `billing_error`, `rate_limit`, `invalid_request`, `server_error` or `unknown`.
+    pub error: Option<str> = .None
+    pub usage: Option<std.json.Value> = .None
+    pub message_id: Option<str> = .None
+    pub stop_reason: Option<str> = .None
+    pub session_id: Option<str> = .None
+    pub uuid: Option<str> = .None
+    /// The user message this turn answers. Set on the first top-level message after it changes.
+    pub user_message_uuid: Option<str> = .None
+    pub user_message_uuids: Option<Vec<str>> = .None
+}
+
+/// A `system` message. Every one keeps its raw `subtype` and `data`; the subtypes this version
+/// knows are also typed in `detail`. For `init`, see `SystemMessage.init`.
+@derive(Eq)
+pub struct SystemMessage {
+    pub subtype: str
+    pub data: std.json.Value
+    pub detail: SystemMessage.Detail = .Other
+}
+
+@derive(Eq)
+pub enum SystemMessage.Detail {
+    Other
+    TaskStarted(TaskStarted)
+    TaskProgress(TaskProgress)
+    TaskNotification(TaskNotification)
+    TaskUpdated(TaskUpdated)
+    MirrorError(MirrorError)
+    HookEvent(HookEvent)
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct TaskUsage {
+    @std.Json(default: true) pub total_tokens: i64
+    @std.Json(default: true) pub tool_uses: i64
+    @std.Json(default: true) pub duration_ms: i64
+}
+
+/// A task started.
+@derive(Eq)
+pub struct TaskStarted {
+    pub task_id: str
+    pub description: str
+    pub uuid: str
+    pub session_id: str
+    pub tool_use_id: Option<str> = .None
+    pub task_type: Option<str> = .None
+}
+
+/// A task is under way.
+@derive(Eq)
+pub struct TaskProgress {
+    pub task_id: str
+    pub description: str
+    pub usage: TaskUsage
+    pub uuid: str
+    pub session_id: str
+    pub tool_use_id: Option<str> = .None
+    pub last_tool_name: Option<str> = .None
+}
+
+/// A task completed, failed or was stopped. Not every finished task sends one: a background task may
+/// report its end only through a `TaskUpdated` with a terminal status, so clear tracked ids on either.
+@derive(Eq)
+pub struct TaskNotification {
+    pub task_id: str
+    /// `completed`, `failed` or `stopped`.
+    pub status: str
+    pub output_file: str
+    pub summary: str
+    pub uuid: str
+    pub session_id: str
+    pub tool_use_id: Option<str> = .None
+    pub usage: Option<TaskUsage> = .None
+}
+
+/// A background task's state changed. `patch` holds the fields that changed.
+@derive(Eq)
+pub struct TaskUpdated {
+    pub task_id: str
+    pub patch: std.json.Value
+    /// `pending`, `running`, `paused`, `completed`, `failed` or `killed`.
+    pub status: Option<str> = .None
+    pub session_id: Option<str> = .None
+    pub uuid: Option<str> = .None
+}
+
+/// `SessionStore.append` failed. The transcript on disk is safe and the session goes on, but the
+/// store may be missing this batch. The SDK makes this message; the CLI never sends it.
+@derive(Eq)
+pub struct MirrorError {
+    pub key: Option<SessionKey> = .None
+    pub error: str = ""
+}
+
+/// A hook started or finished, sent when `Options.include_hook_events` is on. The full event is in
+/// the message's `data`.
+@derive(Eq)
+pub struct HookEvent {
+    pub hook_event_name: str
+    pub session_id: Option<str> = .None
+    pub uuid: Option<str> = .None
+}
+
+/// The statuses that mean a task is over, across `TaskNotification` and `TaskUpdated`.
+pub const TERMINAL_TASK_STATUSES: [str; 4] = ["completed", "failed", "stopped", "killed"]
+
+pub fn is_terminal_task_status(status: str) -> bool {
+    status == "completed" || status == "failed" || status == "stopped" || status == "killed"
+}
+
+/// A tool use a `PreToolUse` hook deferred. The run stops so the caller can decide whether to resume.
+@derive(Eq)
+pub struct DeferredToolUse { pub id: str, pub name: str, pub input: std.json.Value }
+
+/// Tokens and cost of one model, from `ResultMessage.usage_by_model`.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ModelUsage {
+    @std.Json(default: true) pub input_tokens: i64
+    @std.Json(default: true) pub output_tokens: i64
+    @std.Json(default: true) pub cache_read_input_tokens: i64
+    @std.Json(default: true) pub cache_creation_input_tokens: i64
+    @std.Json(default: true) pub web_search_requests: i64
+    @std.Json(rename: "costUSD", default: true) pub cost_usd: f64
+    @std.Json(default: true) pub context_window: i64
+    @std.Json(default: true) pub max_output_tokens: i64
+    /// The model id the price was looked up by.
+    @std.Json(default: true) pub canonical_model: Option<str>
+    /// `firstParty`, `bedrock`, `vertex`, `foundry` and so on.
+    @std.Json(default: true) pub provider: Option<str>
+}
+
+/// The end of a turn, with its cost and usage.
+@derive(Eq)
+pub struct ResultMessage {
+    pub subtype: str
+    pub duration_ms: i64
+    pub duration_api_ms: i64
+    pub is_error: bool
+    pub num_turns: i64
+    pub session_id: str
+    pub stop_reason: Option<str> = .None
+    pub total_cost_usd: Option<f64> = .None
+    pub usage: Option<std.json.Value> = .None
+    pub result: Option<str> = .None
+    pub structured_output: Option<std.json.Value> = .None
+    /// Keyed by model; `ResultMessage.usage_by_model` types one entry.
+    pub model_usage: Option<std.json.Value> = .None
+    pub permission_denials: Option<Vec<std.json.Value>> = .None
+    pub deferred_tool_use: Option<DeferredToolUse> = .None
+    pub errors: Option<Vec<str>> = .None
+    /// The HTTP status of the failed API call when `is_error` is set and `subtype` is `success`.
+    pub api_error_status: Option<i64> = .None
+    pub uuid: Option<str> = .None
+    /// `completed`, `max_turns`, `aborted_streaming`, `aborted_tools` and so on.
+    pub terminal_reason: Option<str> = .None
+    pub origin: Option<MessageOrigin> = .None
+    /// The user message that started this turn, when it was sent with a uuid.
+    pub user_message_uuid: Option<str> = .None
+    /// Every user message this turn took in, in order; the CLI lists at most 64.
+    pub user_message_uuids: Option<Vec<str>> = .None
+}
+
+pub fn ResultMessage.usage_by_model(r: ResultMessage, model: str) -> Option<ModelUsage> {
+    if r.model_usage is .Some(all) && all.get_view(model) is .Some(one) {
+        (try std.json.decode<ModelUsage>(one.encode())).ok()
+    } else { .None }
+}
+
+/// A partial message, sent when `Options.include_partial_messages` is on. `event` is the raw
+/// Anthropic API stream event.
+@derive(Eq)
+pub struct StreamEvent {
+    pub uuid: str
+    pub session_id: str
+    pub event: std.json.Value
+    pub parent_tool_use_id: Option<str> = .None
+    pub user_message_uuid: Option<str> = .None
+    pub user_message_uuids: Option<Vec<str>> = .None
+}
+
+@derive(Eq)
+pub struct RateLimitInfo {
+    /// `allowed`, `allowed_warning` or `rejected`.
+    pub status: str
+    /// Unix time at which the window resets.
+    pub resets_at: Option<i64> = .None
+    /// `five_hour`, `seven_day`, `seven_day_opus`, `seven_day_sonnet` or `overage`.
+    pub rate_limit_type: Option<str> = .None
+    /// How much of the limit is used, from 0 to 1.
+    pub utilization: Option<f64> = .None
+    pub overage_status: Option<str> = .None
+    pub overage_resets_at: Option<i64> = .None
+    pub overage_disabled_reason: Option<str> = .None
+    /// Everything the CLI sent, including fields this version doesn't know.
+    pub raw: std.json.Value
+}
+
+/// The rate limit status changed.
+@derive(Eq)
+pub struct RateLimitEvent {
+    pub rate_limit_info: RateLimitInfo
+    pub uuid: str
+    pub session_id: str
+}
+
+/// The conversation was replaced without ending the connection, for example by `/clear`. Running
+/// totals such as `total_cost_usd` start over, so note them down when this arrives.
+@derive(Eq)
+pub struct ConversationReset {
+    /// Identifies the fresh conversation; it is not the new `session_id`.
+    pub new_conversation_id: str
+    pub uuid: str
+    pub session_id: str
+}
+
+@derive(Eq)
+pub enum Message {
+    User(UserMessage)
+    Assistant(AssistantMessage)
+    System(SystemMessage)
+    Result(ResultMessage)
+    StreamEvent(StreamEvent)
+    RateLimit(RateLimitEvent)
+    ConversationReset(ConversationReset)
+}
+
+/// The text of every text block of an assistant message, joined.
+pub fn AssistantMessage.text(m: AssistantMessage) -> str {
+    let out = ""
+    for block in m.content {
+        if block is .Text(t) { out.push(t.text) }
+    }
+    out
+}
+
+/// An MCP server listed by `SystemInit`.
+@derive(Eq, std.Json)
+pub struct SystemInit.McpServer {
+    @std.Json(default: true) pub name: str
+    @std.Json(default: true) pub status: str
+    @std.Json(default: true) pub source: Option<str>
+}
+
+/// A loaded plugin listed by `SystemInit`.
+@derive(Eq, std.Json)
+pub struct SystemInit.Plugin {
+    @std.Json(default: true) pub name: str
+    @std.Json(default: true) pub path: str
+    @std.Json(default: true) pub version: Option<str>
+}
+
+/// A plugin that did not load, listed by `SystemInit`.
+@derive(Eq, std.Json)
+pub struct SystemInit.PluginError {
+    @std.Json(default: true) pub plugin: str
+    @std.Json(rename: "type", default: true) pub kind: str
+    @std.Json(default: true) pub message: str
+    @std.Json(default: true) pub path: Option<str>
+}
+
+/// The session metadata the CLI sends at the start of each turn. A field the CLI left out reads as
+/// empty.
+@derive(Eq, std.Json)
+pub struct SystemInit {
+    @std.Json(default: true) pub uuid: str
+    @std.Json(default: true) pub session_id: str
+    @std.Json(default: true) pub agents: Option<Vec<str>>
+    /// `ANTHROPIC_API_KEY`, `apiKeyHelper`, `/login managed key` or `none`.
+    @std.Json(rename: "apiKeySource", default: true) pub api_key_source: str
+    @std.Json(default: true) pub betas: Option<Vec<str>>
+    @std.Json(default: true) pub claude_code_version: str
+    @std.Json(default: true) pub cwd: str
+    @std.Json(default: true) pub tools: Vec<str>
+    @std.Json(default: true) pub mcp_servers: Vec<SystemInit.McpServer>
+    @std.Json(default: true) pub model: str
+    @std.Json(rename: "permissionMode", default: true) pub permission_mode: str
+    @std.Json(default: true) pub slash_commands: Vec<str>
+    @std.Json(default: true) pub terminal_slash_commands: Option<Vec<str>>
+    @std.Json(default: true) pub output_style: str
+    @std.Json(default: true) pub skills: Vec<str>
+    @std.Json(default: true) pub plugins: Vec<SystemInit.Plugin>
+    @std.Json(default: true) pub plugin_errors: Option<Vec<SystemInit.PluginError>>
+    @std.Json(default: true) pub fast_mode_state: Option<str>
+    @std.Json(default: true) pub fast_mode_disabled_reason: Option<str>
+    /// Protocol features of this CLI, to test for instead of comparing versions.
+    @std.Json(default: true) pub capabilities: Option<Vec<str>>
+}
+
+/// The session metadata, when this is an `init` message of the shape this version knows.
+pub fn SystemMessage.init(m: SystemMessage) -> Option<SystemInit> {
+    if m.subtype != "init" { return .None }
+    (try std.json.decode<SystemInit>(m.data.encode())).ok()
+}

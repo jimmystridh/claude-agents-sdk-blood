@@ -1,0 +1,526 @@
+namespace claude_agents
+
+test "transport: test_find_cli_not_found" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Callbacks.Silent } {
+        provide { std.sys.MemFs } {
+            provide { NoStore, Transport.Subprocess } {
+                let missing = try frames_of(Options {})
+                assert missing is .Err(.CliNotFound { .. })
+                assert text_of_failure(missing).contains("Claude Code not found")
+            }
+        }
+    }
+}
+
+test "transport: test_init_does_not_call_find_cli" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert command_for(Options {})?[0] == DEFAULT_CLI }
+}
+
+test "transport: test_connect_with_nonexistent_cwd" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Callbacks.Silent } {
+        provide { NoStore, Transport.Subprocess } {
+            let missing = try frames_of(Options { cli_path: .Some(DEFAULT_CLI.clone()), cwd: .Some("/this/directory/does/not/exist") })
+            assert missing is .Err(.Connection { .. })
+            assert text_of_failure(missing).contains("/this/directory/does/not/exist")
+        }
+    }
+}
+
+test "a CLI path that doesn't exist is named in the failure" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Callbacks.Silent } {
+        provide { NoStore, Transport.Subprocess } {
+            let missing = try frames_of(Options { cli_path: .Some("/nowhere/claude") })
+            assert missing == .Err(Error.cli_not_found("Claude Code not found at", .Some("/nowhere/claude")))
+        }
+    }
+}
+
+test "transport: test_init_uses_provided_cli_path" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Callbacks.Silent } {
+        provide { NoStore, Transport.Subprocess } {
+            with_folder { folder => {
+                let cli = fake_cli(folder, "echo '{\"type\":\"result\"}'")?
+                assert frames_of(Options { cli_path: .Some(cli) })?.len() == 1
+            } }?
+        }
+    }
+}
+
+test "transport: test_read_messages" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Callbacks.Silent } {
+        provide { NoStore, Transport.Subprocess } {
+            with_folder { folder => {
+                let cli = fake_cli(folder, "read -r line; echo \"{\\\"type\\\":\\\"echo\\\",\\\"heard\\\":$$line}\"")?
+                let link = Transport.connect(Options { cli_path: .Some(cli) }, Map.new())?
+                defer Transport.close(move link)
+                Transport.send(mut link, "[1,2]")?
+                assert read_to_end(mut link)? == [value(r#"{"type":"echo","heard":[1,2]}"#)?]
+            } }?
+        }
+    }
+}
+
+test "transport: test_connect_close" {
+    provide { std.sys.Host, std.tasks.PoolTasks, TestLog, Callbacks.Silent } {
+        provide { NoStore, Transport.Subprocess } {
+            with_folder { folder => {
+                let cli = fake_cli(folder, "trap 'touch \"$$D/stopped\"' TERM\ncat >/dev/null\ntouch \"$$D/finished\"")?
+                let link = Transport.connect(Options { cli_path: .Some(cli) }, Map.new())?
+                Transport.close(move link)
+                assert std.sys.Fs.exists("$folder/finished")?
+                assert !std.sys.Fs.exists("$folder/stopped")?
+                assert warnings().is_empty()
+            } }?
+        }
+    }
+}
+
+/// Closes the link with a shorter grace period than a caller gets.
+priv fn close_within(move link: Link, grace_ms: u64) needs { std.sys.Process, std.sys.Clock, std.Log, Callbacks } {
+    let Link { process, .. } = move link
+    for p in move process { stop_cli(move p, grace_ms * 1_000_000) }
+}
+
+priv fn is_running(pid: u32) -> bool needs { std.sys.Process } { (try std.sys.Process.kill(pid.to_u64(), 0)).is_ok() }
+
+/// Waits until the fake CLI has said it is ready, so its traps are set.
+priv fn await_ready(mut link: Link) needs { Transport } fails { Error } {
+    loop { if Transport.receive(mut link, 1_000_000_000)? is .Message(_) { return } }
+}
+
+test "transport: test_close_terminates_after_grace_period_timeout" {
+    provide { std.sys.Host, std.tasks.PoolTasks, TestLog, Callbacks.Silent } {
+        provide { NoStore, Transport.Subprocess } {
+            with_folder { folder => {
+                let cli = fake_cli(folder, "trap 'touch \"$$D/asked\"' TERM\necho '{}'\nwhile :; do sleep 0.02; done")?
+                let link = Transport.connect(Options { cli_path: .Some(cli) }, Map.new())?
+                let ready = try await_ready(mut link)
+                let pid = link.process[0].child.pid()
+                close_within(move link, 300)
+                ready?
+                assert std.sys.Fs.exists("$folder/asked")?
+                assert !is_running(pid)
+                assert warnings().len() == 1
+                assert warnings()[0].contains("still running")
+            } }?
+        }
+    }
+}
+
+test "transport: test_close_sigterm_succeeds_no_sigkill" {
+    provide { std.sys.Host, std.tasks.PoolTasks, TestLog, Callbacks.Silent } {
+        provide { NoStore, Transport.Subprocess } {
+            with_folder { folder => {
+                let cli = fake_cli(folder, "trap 'sleep 0.1; touch \"$$D/finished\"; exit 0' TERM\necho '{}'\nwhile :; do sleep 0.02; done")?
+                let link = Transport.connect(Options { cli_path: .Some(cli) }, Map.new())?
+                let ready = try await_ready(mut link)
+                close_within(move link, 2_000)
+                ready?
+                assert std.sys.Fs.exists("$folder/finished")?
+            } }?
+        }
+    }
+}
+
+test "transport: test_close_skips_wait_when_already_exited" {
+    provide { std.sys.Host, std.tasks.PoolTasks, TestLog, Callbacks.Silent } {
+        provide { NoStore, Transport.Subprocess } {
+            with_folder { folder => {
+                let cli = fake_cli(folder, "exit 0")?
+                let link = Transport.connect(Options { cli_path: .Some(cli) }, Map.new())?
+                let read = try read_to_end(mut link)
+                let before = std.sys.Clock.now()
+                Transport.close(move link)
+                assert read?.is_empty()
+                assert std.sys.Clock.now() - before < 1_000_000_000
+                assert warnings().is_empty()
+            } }?
+        }
+    }
+}
+
+/// The environment a CLI started with these options gets.
+priv fn passed_environment(options: Options, ambient: Map<str, str>) -> Map<str, str> needs { std.sys.Host, std.tasks.Tasks, std.Log } fails { Error, std.sys.IoError, std.Malformed } {
+    let out: Map<str, str> = Map.new()
+    provide { Callbacks.Silent } {
+        provide { NoStore, Transport.Subprocess } {
+            with_folder { folder => {
+                let o = options.clone()
+                o.cli_path = .Some(write_program("$folder/claude", "#!/bin/sh\n/usr/bin/env > '$folder/environment'\n")?)
+                let link = Transport.connect(o, ambient)?
+                defer Transport.close(move link)
+                let _ = read_to_end(mut link)?
+                for line in std.sys.Fs.read_text("$folder/environment")?.lines() {
+                    let at = line.find("=") ?? { continue }
+                    out.insert(line[0..at].clone(), line[at + 1..line.len()].clone())
+                }
+            } }?
+        }
+    }
+    out
+}
+
+test "transport: test_env_vars_passed_to_subprocess" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let mine = std.Uuid.v4()?.text()
+        let env = passed_environment(Options { env: str_map([("MY_TEST_VAR", mine.clone())]) }, current_environment())?
+        assert env.lookup("MY_TEST_VAR") == .Some(mine)
+        assert env.lookup("CLAUDE_CODE_ENTRYPOINT") == .Some("sdk-py")
+        assert env.lookup("PATH") == std.sys.Env.var("PATH")
+    }
+}
+
+test "transport: test_caller_can_override_entrypoint" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let env = passed_environment(Options { env: str_map([("CLAUDE_CODE_ENTRYPOINT", "custom-caller")]) }, Map.new())?
+        assert env.lookup("CLAUDE_CODE_ENTRYPOINT") == .Some("custom-caller")
+        assert env.contains("CLAUDE_AGENT_SDK_VERSION")
+    }
+}
+
+test "transport: test_sdk_reads_session_state_unless_caller_chose" {
+    let name = "CLAUDE_CODE_SDK_READS_SESSION_STATE"
+    let none: Vec<(str, str)> = []
+    let off: Vec<(str, str)> = [(name.clone(), "0")]
+    let other_case: Vec<(str, str)> = [("claude_code_sdk_reads_session_state", "0")]
+    let cases: Vec<(Vec<(str, str)>, Vec<(str, str)>, Option<str>)> = [
+        (none.clone(), none.clone(), .Some("1")),
+        (off.clone(), none.clone(), .Some("0")),
+        (none.clone(), off.clone(), .Some("0")),
+        (other_case, none.clone(), .None),
+    ]
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        for (chosen, ambient, expected) in cases {
+            let env = passed_environment(Options { env: str_map(chosen) }, str_map(ambient))?
+            assert env.lookup(name) == expected
+            assert !env.contains("CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS")
+        }
+    }
+}
+
+priv const ACTIVE_SPAN: str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+priv const OUTER_SPAN: str = "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01"
+
+test "transport: test_otel_trace_context_propagated_to_subprocess" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let env = passed_environment(Options { trace: std.log.parse_traceparent(ACTIVE_SPAN), env: str_map([("TRACESTATE", "vendor=value")]) }, Map.new())?
+        assert env.lookup("TRACEPARENT") == .Some(ACTIVE_SPAN.clone())
+        assert env.lookup("TRACESTATE") == .Some("vendor=value")
+    }
+}
+
+test "transport: test_otel_trace_context_does_not_override_user_env" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let env = passed_environment(Options { trace: std.log.parse_traceparent(ACTIVE_SPAN), env: str_map([("TRACEPARENT", "custom")]) }, Map.new())?
+        assert env.lookup("TRACEPARENT") == .Some("custom")
+    }
+}
+
+test "transport: test_otel_trace_context_noop_without_opentelemetry" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } { assert !passed_environment(Options {}, Map.new())?.contains("TRACEPARENT") }
+}
+
+test "transport: test_otel_trace_context_overwrites_inherited_env" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let env = passed_environment(Options { trace: std.log.parse_traceparent(ACTIVE_SPAN) }, str_map([("TRACEPARENT", OUTER_SPAN.clone()), ("TRACESTATE", "vendor=stale")]))?
+        assert env.lookup("TRACEPARENT") == .Some(ACTIVE_SPAN.clone())
+        assert !env.contains("TRACESTATE")
+    }
+}
+
+test "transport: test_otel_no_active_span_preserves_inherited_env" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let env = passed_environment(Options {}, str_map([("TRACEPARENT", OUTER_SPAN.clone()), ("TRACESTATE", "vendor=abc")]))?
+        assert env.lookup("TRACEPARENT") == .Some(OUTER_SPAN.clone())
+        assert env.lookup("TRACESTATE") == .Some("vendor=abc")
+    }
+}
+
+test "transport: test_otel_propagator_error_does_not_break_connect" {
+    let broken = std.log.SpanContext { trace_id: std.log.TraceId.zero(), span_id: std.log.SpanId.zero(), flags: 1 }
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        assert !passed_environment(Options { trace: .Some(broken) }, Map.new())?.contains("TRACEPARENT")
+    }
+}
+
+test "transport: test_claudecode_env_var_not_inherited" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let env = passed_environment(Options {}, str_map([("CLAUDECODE", "1")]))?
+        assert !env.contains("CLAUDECODE")
+        assert env.contains("CLAUDE_CODE_ENTRYPOINT")
+        assert env.contains("CLAUDE_AGENT_SDK_VERSION")
+    }
+}
+
+test "transport: test_claudecode_can_be_set_via_options_env" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        assert passed_environment(Options { env: str_map([("CLAUDECODE", "1")]) }, Map.new())?.lookup("CLAUDECODE") == .Some("1")
+    }
+}
+
+/// The warnings a CLI with these messages leads to.
+priv fn warnings_about(frames: Vec<str>, ambient: Map<str, str>) -> Vec<str> needs { std.sys.Host, std.tasks.Tasks, std.Log, TestLogControl } fails { Error, std.sys.IoError } {
+    let found: Vec<str> = []
+    let read: u64 = 0
+    provide { Callbacks.Silent } {
+        provide { NoStore, Transport.Subprocess } {
+            with_folder { folder => {
+                std.sys.write_text("$folder/frames", std.text.join(frames, "\n"))?
+                let link = Transport.connect(Options { cli_path: .Some(fake_cli(folder, "cat \"$$D/frames\"")?) }, ambient)?
+                defer Transport.close(move link)
+                read = read_to_end(mut link)?.len()
+                found = [line.replace(folder, "") for line in warnings()]
+            } }?
+        }
+    }
+    assert read == frames.len()
+    found
+}
+
+test "transport: test_cli_too_old_to_report_its_version_warns_once" {
+    let init = r#"{"type":"system","subtype":"init"}"#
+    provide { std.sys.Host, std.tasks.PoolTasks, TestLog } {
+        let found = warnings_about([init.clone(), init.clone()], Map.new())?
+        assert found.len() == 1
+        assert found[0].contains("/claude")
+        assert found[0].contains("2.0.0")
+    }
+}
+
+test "transport: test_supported_cli_version_does_not_warn" {
+    provide { std.sys.Host, std.tasks.PoolTasks, TestLog } {
+        for version in ["2.0.20", "99.99.99"] {
+            assert warnings_about([r#"{"type":"system","subtype":"init","claude_code_version":"VERSION"}"#.replace("VERSION", version)], Map.new())?.is_empty()
+        }
+    }
+}
+
+test "transport: test_version_warning_can_be_skipped" {
+    provide { std.sys.Host, std.tasks.PoolTasks, TestLog } {
+        assert warnings_about([r#"{"type":"system","subtype":"init"}"#], str_map([("CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK", "1")]))?.is_empty()
+    }
+}
+
+/// Waits until this many bytes of an unfinished line on standard error have arrived.
+priv fn await_partial_line(mut link: Link, length: u64) needs { Transport } fails { Error } {
+    while LineFramer.waiting(link.process[0].err) != length { let _ = Transport.receive(mut link, 10_000_000)? }
+}
+
+test "transport: test_stderr_line_split_across_chunks_is_reassembled" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, StderrLines } {
+        provide { NoStore, Transport.Subprocess } {
+            with_folder { folder => {
+                let cli = fake_cli(folder, "printf 'a warning that got ' >&2; read -r go; printf 'split across two reads\\nnext line\\n' >&2")?
+                let link = Transport.connect(Options { cli_path: .Some(cli), stderr: true }, Map.new())?
+                defer Transport.close(move link)
+                await_partial_line(mut link, 19)?
+                assert StderrControl.stderr_lines().is_empty()
+                Transport.send(mut link, "go")?
+                let _ = read_to_end(mut link)?
+                assert StderrControl.stderr_lines() == ["a warning that got split across two reads", "next line"]
+            } }?
+        }
+    }
+}
+
+test "transport: test_stderr_line_without_newline_is_flushed_at_buffer_limit" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, StderrLines } {
+        provide { NoStore, Transport.Subprocess } {
+            with_folder { folder => {
+                let cli = fake_cli(folder, "printf aaaaa >&2; read -r go; printf aaaaa >&2; read -r go; printf aaaaa >&2; read -r go; printf 'bbb\\n' >&2")?
+                let link = Transport.connect(Options { cli_path: .Some(cli), stderr: true, max_buffer_size: .Some(10) }, Map.new())?
+                defer Transport.close(move link)
+                await_partial_line(mut link, 5)?
+                Transport.send(mut link, "go")?
+                await_partial_line(mut link, 10)?
+                Transport.send(mut link, "go")?
+                await_partial_line(mut link, 0)?
+                Transport.send(mut link, "go")?
+                let _ = read_to_end(mut link)?
+                assert StderrControl.stderr_lines() == ["aaaaaaaaaaaaaaa", "bbb"]
+            } }?
+        }
+    }
+}
+
+test "transport: test_stderr_pending_line_is_flushed_when_task_is_cancelled" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, StderrLines } {
+        provide { NoStore, Transport.Subprocess } {
+            with_folder { folder => {
+                let cli = fake_cli(folder, "printf 'Error: model overloaded' >&2; cat >/dev/null")?
+                let link = Transport.connect(Options { cli_path: .Some(cli), stderr: true }, Map.new())?
+                let arrived = try await_partial_line(mut link, 23)
+                assert StderrControl.stderr_lines().is_empty()
+                Transport.close(move link)
+                arrived?
+                assert StderrControl.stderr_lines() == ["Error: model overloaded"]
+            } }?
+        }
+    }
+}
+
+test "a CLI that fills every pipe at once doesn't block" {
+    // 2 MB each way: each side writes more than a pipe holds before it reads anything.
+    let script = """
+        cat "$$D/lines" & cat "$$D/noise" >&2 & wait
+        cat > "$$D/heard"
+        """
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, StderrLines } {
+        provide { NoStore, Transport.Subprocess } {
+            with_folder { folder => {
+                std.sys.write_text("$folder/lines", "{\"type\":\"assistant\",\"text\":\"${"x".repeat(1_000)}\"}\n".repeat(2_000))?
+                std.sys.write_text("$folder/noise", "${"n".repeat(1_000)}\n".repeat(2_000))?
+                let link = Transport.connect(Options { cli_path: .Some(fake_cli(folder, script)?), stderr: true }, Map.new())?
+                defer Transport.close(move link)
+                let sent = json_str("y".repeat(1_000)).encode()
+                for _ in 0..2_000 { Transport.send(mut link, sent)? }
+                Transport.end_input(mut link)
+                assert read_to_end(mut link)?.len() == 2_000
+                assert StderrControl.stderr_lines().len() == 2_000
+                assert std.sys.Fs.stat("$folder/heard")?.len == 2_000 * (sent.len() + 1)
+            } }?
+        }
+    }
+}
+
+test "a CLI that crashes is reported after what it still said" {
+    let endings: Vec<(str, i64)> = [("exit 3", 3), ("kill -9 $$$$", -9)]
+    for (ending, code) in endings {
+        provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Callbacks.Silent } { provide { NoStore, Transport.Subprocess } {
+            with_folder { folder => {
+                let link = Transport.connect(Options { cli_path: .Some(fake_cli(folder, "echo '{\"type\":\"system\"}'\n$ending")?) }, Map.new())?
+                defer Transport.close(move link)
+                let first = Transport.receive(mut link, 5_000_000_000)?
+                assert first is .Message(m) && json_str_field(m, "type") == .Some("system")
+                let failure = ProcessFailure { message: "Command failed with exit code $code", exit_code: .Some(code), stderr: .Some("Check stderr output for details") }
+                assert (try Transport.receive(mut link, 5_000_000_000)) is .Err(.Process(why)) && why == failure
+            } }?
+        } }
+    }
+}
+
+/// Why this CLI path isn't started on that system, or "" when it may be.
+priv fn cli_refusal(path: str, flavor: std.path.PathFlavor) -> str { text_of_failure(try refuse_batch_cli(path, flavor)) }
+
+test "transport: test_explicit_bat_cli_path_is_refused" {
+    assert cli_refusal(r"C:\tools\claude.bat", .Windows).contains("batch script")
+}
+
+test "transport: test_suffix_tricks_are_refused" {
+    let paths: Vec<str> = [
+        r"C:\tools\claude.cmd.", r"C:\tools\claude.CMD ", r"C:\tools\claude.cmd:stream", r"C:\tools\.cmd",
+        "C:claude.cmd", "C:/tools/claude.cmd", r"\\server\share\claude.cmd", r"C:\tools\claude.cmd\.",
+        r"C:\tools\claude.cmd\x\..", r"C:\tools\claude.cmd\x\.. ", r"C:\tools\claude.cmd\x\.. .", r"C:\tools\claude.cmd\\.",
+        "C:/tools/claude.cmd//x/..", "C:\\tools\\claude.cmd\\", r"C:\tools\claude.cmd\...", r"C:\tools\claude.cmd\....",
+        r"C:\tools\claude:evil.cmd", r"C:\tools\claude.exe:evil.cmd", ":claude.cmd", r"C:\tools\claude.cmd\...\..",
+        r"C:\tools\claude.cmd\. .\..", r"C:\tools\claude.cmd\ \..", r"C:\tools\claude.cmd\.. \..",
+    ]
+    assert paths.len() == 23
+    for path in paths { assert cli_refusal(path, .Windows).contains("batch script") }
+}
+
+test "transport: test_native_exe_is_allowed_on_windows" { assert cli_refusal(r"C:\Users\u\.local\bin\claude.EXE", .Windows) == "" }
+
+test "transport: test_guard_is_a_no_op_off_windows" { assert cli_refusal("/odd/claude.cmd", .Posix) == "" }
+
+test "transport: test_posix_platforms_are_unchanged" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Callbacks.Silent } {
+        provide { NoStore, Transport.Subprocess } {
+            with_folder { folder => {
+                let _ = write_program("$folder/bin/claude", "#!/bin/sh\necho '{\"type\":\"found\"}'\n")?
+                let link = Transport.connect(Options {}, str_map([("PATH", "/nowhere:$folder/bin")]))?
+                defer Transport.close(move link)
+                assert link.process[0].cli == "$folder/bin/claude"
+                assert read_to_end(mut link)?.len() == 1
+            } }?
+        }
+    }
+}
+
+priv fn not_found_message(flavor: std.path.PathFlavor) -> str {
+    provide { std.sys.Fs.Empty } { text_of_failure(try find_cli_in(str_map([("PATH", "")]), flavor)) }
+}
+
+test "transport: test_not_found_message_on_windows_recommends_native_exe" {
+    let message = not_found_message(.Windows)
+    assert message.contains("claude.exe")
+    assert message.find("install.ps1")? < message.find("npm")?
+    assert message.contains("refuses")
+}
+
+test "transport: test_not_found_message_off_windows_is_unchanged" {
+    let message = not_found_message(.Posix)
+    assert message.starts_with("Claude Code not found. Install with:\n  npm install -g @anthropic-ai/claude-code\n")
+    assert !message.contains("install.ps1")
+}
+
+/// Looks for the CLI as on Windows, with these programs and `PATH` entries. Relative ones start at the
+/// working directory, `./`; all others in a temporary folder.
+priv fn find_on_windows(folder: str, programs: Vec<str>, path: Vec<str>, home: str = "home") -> Result<str, Error> needs { std.sys.Fs } fails { std.sys.IoError } {
+    for program in programs { let _ = write_program("$folder/$program", "")? }
+    let entries: Vec<str> = [if entry.is_empty() || entry.starts_with(".") { entry.clone() } else { "$folder/$entry" } for entry in path]
+    let environment = str_map([("PATH", std.text.join(entries, ":")), ("USERPROFILE", if home.is_empty() { "" } else { "$folder/$home" })])
+    let found = try find_cli_in(environment, .Windows)
+    match found {
+        .Ok(cli) => .Ok(cli.replace("$folder/", "")),
+        .Err(e) => .Err(e.clone()),
+    }
+}
+
+/// `path` as seen from the working directory.
+priv fn from_working_directory(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let up = ["../" for part in std.sys.Fs.resolve(".")?.split("/") if !part.is_empty()]
+    "${std.text.join(up, "")}${path[1..path.len()]}"
+}
+
+test "transport: test_finds_native_exe_on_path" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_folder { folder => { assert find_on_windows(folder, ["bin/claude.exe"], ["missing", "bin"])? == .Ok("bin/claude.exe") } }?
+    }
+}
+
+test "transport: test_working_directory_is_not_searched" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_folder { folder => {
+            let _ = write_program("$folder/tools/claude.exe", "")?
+            let tools = from_working_directory("$folder/tools")?
+            assert is_program("$tools/claude.exe")
+            assert find_on_windows(folder, ["bin/claude.exe"], ["", ".", tools, "bin"])? == .Ok("bin/claude.exe")
+        } }?
+    }
+}
+
+test "transport: test_only_working_directory_hits_is_not_found" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_folder { folder => {
+            let _ = write_program("$folder/tools/claude.exe", "")?
+            assert find_on_windows(folder, [], ["", ".", from_working_directory("$folder/tools")?])? is .Err(.CliNotFound { .. })
+        } }?
+    }
+}
+
+test "transport: test_shim_and_wrapper_do_not_shadow_native_exe" {
+    let programs: Vec<str> = ["npm/claude.cmd", "npm/claude.exe.cmd", "wsl/claude", "bin/claude.exe"]
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_folder { folder => { assert find_on_windows(folder, programs, ["npm", "wsl", "bin"])? == .Ok("bin/claude.exe") } }?
+    }
+}
+
+test "transport: test_shim_only_machine_gets_the_native_install_message" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_folder { folder => { assert text_of_failure(find_on_windows(folder, ["npm/claude.cmd"], ["npm"])?).contains("claude.cmd shim") } }?
+    }
+}
+
+test "transport: test_path_hit_does_not_need_a_home_directory" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_folder { folder => { assert find_on_windows(folder, ["bin/claude.exe"], ["bin"], "")? == .Ok("bin/claude.exe") } }?
+    }
+}
+
+test "transport: test_native_installer_location_is_the_fallback" {
+    let programs: Vec<str> = ["home/.local/bin/claude.exe", "home/.local/bin/claude"]
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_folder { folder => { assert find_on_windows(folder, programs, ["missing"])? == .Ok("home/.local/bin/claude.exe") } }?
+    }
+}

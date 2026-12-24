@@ -1,0 +1,28 @@
+namespace claude_agents
+
+priv fn scalars_of(field: str) -> str fails { std.Malformed, std.Overflow } {
+    let out = ""
+    for word in field.split(" ") { out.push_char(std.text.Char(std.num.parse_u64_radix(word, 16)?.to_u32())) }
+    out
+}
+
+test "normalize agrees with Python's unicodedata" {
+    provide { std.sys.Host } {
+        let checked: u64 = 0
+        for line in std.sys.Fs.read_text("fixtures/unicode_normalization.txt")?.lines() {
+            let fields = line.split(";")
+            let text = scalars_of(fields[0])?
+            assert normalize(text, .Composed) == scalars_of(fields[1])?
+            assert normalize(text, .Compatible) == scalars_of(fields[2])?
+            checked += 1
+        }
+        assert checked > 500
+    }
+}
+
+test "normalize leaves plain text alone and composes accents" {
+    assert normalize("plain /path-1", .Compatible) == "plain /path-1"
+    assert normalize("/tmp/smo\u{308}rga\u{30A}s", .Composed) == "/tmp/smörgås"
+    assert normalize("ﬁ", .Composed) == "ﬁ"
+    assert normalize("ﬁ", .Compatible) == "fi"
+}

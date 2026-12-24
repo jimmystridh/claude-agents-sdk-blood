@@ -1,0 +1,830 @@
+namespace claude_agents
+
+priv const INIT: str = r#"{"type":"system","subtype":"init","session_id":"sess-1","uuid":"u"}"#
+/// The end of a shell, which the client doesn't follow.
+priv const SHELL_NOTIFICATION: str = r#"{"type":"system","subtype":"task_notification","task_id":"shell-1","status":"completed","output_file":"/tmp/x","summary":"done","uuid":"u3","session_id":"sess-1"}"#
+
+/// The end of a turn, with these members besides the usual ones.
+priv fn ends(text: str, more: str = "") -> Step {
+    let line = r#"{"type":"result","subtype":"success","duration_ms":1,"duration_api_ms":1,"is_error":false,"num_turns":1,"session_id":"sess-1","result":TEXT,"total_cost_usd":0.0MORE}"#
+    .Say(line.replace("TEXT", json_str(text).encode()).replace("MORE", if more.is_empty() { "" } else { ",$more" }))
+}
+
+/// The member that names the prompts a result answers, by number.
+priv fn names(prompts: Vec<u64>) -> str {
+    let ids: Vec<str> = ["\"$$PROMPT$n\"" for n in prompts]
+    "\"user_message_uuids\":[${std.text.join(ids, ",")}]"
+}
+
+priv const BACKGROUND_ORIGIN: str = r#""origin":{"kind":"task-notification","producer":"session-task"}"#
+
+priv fn prompted() -> Vec<Step> { [.Await("\"type\":\"user\"")] }
+
+priv fn launch_turn(more: str = "") -> Vec<Step> { [.Say(INIT.clone()), says("Launching background agent"), .Say(TASK_STARTED.clone()), ends("LAUNCHED", more)] }
+
+priv fn background_turn(more: str = "") -> Vec<Step> {
+    [.Say(TASK_NOTIFICATION.clone()), .Say(INIT.clone()), says("The background agent found X"), ends("BACKGROUND_FOLLOWUP", if more.is_empty() { BACKGROUND_ORIGIN.clone() } else { "$BACKGROUND_ORIGIN,$more" })]
+}
+
+priv fn prompt_2_turn(more: str = "") -> Vec<Step> { [.Say(INIT.clone()), says("Answer to prompt 2"), ends("ANSWER_2", more)] }
+
+priv fn in_order(parts: Vec<Vec<Step>>) -> Vec<Step> {
+    let out: Vec<Step> = []
+    for part in parts { for step in part { out.push(step.clone()) } }
+    out
+}
+
+/// All but the last step.
+priv fn start_of(steps: Vec<Step>) -> Vec<Step> { steps.slice(0, steps.len() - 1) }
+
+priv fn running() -> Vec<Step> { [session_state("running")] }
+priv fn idle() -> Vec<Step> { [session_state("idle")] }
+
+priv fn opted_in(ceiling_ms: str = "") -> Options {
+    let options = Options { wait_for_background_agents: true }
+    if !ceiling_ms.is_empty() { options.env.insert(CEILING_VARIABLE.clone(), ceiling_ms.clone()) }
+    options
+}
+
+priv fn describe(message: Message) -> str {
+    match message {
+        .Result(r) => "result:${r.result ?? ""}",
+        .Assistant(m) => "assistant:${std.text.join(text_blocks(m), "")}",
+        .System(s) => if s.subtype == "session_state_changed" { "state:${json_str_field(s.data, "state") ?? ""}" } else { s.subtype.clone() },
+        _ => "other",
+    }
+}
+
+/// The next answer to its end.
+priv fn answer_seen(mut client: Client) -> Vec<str> needs { Transport, std.Log, std.sys.Clock } fails { Error } {
+    [describe(m) for m in read_answer(mut client)?]
+}
+
+/// The next answer up to its first result, where the reader leaves.
+priv fn first_result(mut client: Client) -> Vec<str> needs { Transport, std.Log, std.sys.Clock } fails { Error } {
+    let answer = client.receive_response()
+    read_until(mut client, mut answer, "result:")?
+}
+
+/// Reads on until a message that starts with `mark`, or the end of the answer.
+priv fn read_until(mut client: Client, mut answer: Response, mark: str) -> Vec<str> needs { Transport, std.Log, std.sys.Clock } fails { Error } {
+    let out: Vec<str> = []
+    while answer.next(mut client)? is .Some(message) {
+        let shown = describe(message)
+        out.push(shown.clone())
+        if shown.starts_with(mark) { break }
+    }
+    out
+}
+
+/// Whatever comes within 100 ms.
+priv fn drain(mut client: Client) -> Vec<str> needs { Transport, std.Log, std.sys.Clock } fails { Error } {
+    let out: Vec<str> = []
+    let deadline = std.sys.Clock.now() + 100_000_000
+    while next_frame(mut client, .Some(deadline))? is .Some(frame) {
+        if is_host_only_frame(frame) { continue }
+        if parse_message(frame)? is .Some(message) { out.push(describe(message)) }
+    }
+    out
+}
+
+priv fn results_of(seen: Vec<str>) -> Vec<str> { [m.clone() for m in seen if m.starts_with("result:")] }
+
+priv fn last_of(seen: Vec<str>) -> str { if seen.is_empty() { "" } else { seen[seen.len() - 1].clone() } }
+
+/// One prompt answered by these steps: what the reader sees, and after how many milliseconds the
+/// answer ends.
+priv fn ask_once(steps: Vec<Step>, options: Options) -> (Vec<str>, u64) needs { std.sys.Host, std.tasks.Tasks } fails { Error } {
+    let script = in_order([prompted(), steps.clone()])
+    let seen: Vec<str> = []
+    let took: u64 = 0
+    provide { std.Log.Null, Callbacks.Silent, KeptNotes, std.sys.Clock.Test } {
+        provide { SessionStore.Memory, ScriptedCli(move script, answer_text("{}")) } {
+            with_client(options) { mut client => {
+                client.query("start a background agent")?
+                let started = std.sys.Clock.now()
+                seen = answer_seen(mut client)?
+                took = (std.sys.Clock.now() - started) / 1_000_000
+            } }?
+        }
+    }
+    (seen, took)
+}
+
+test "receive_response_background: test_old_cli_without_state_events_stops_at_first_result" {
+    let steps = in_order([prompted(), launch_turn(), background_turn(), prompted(), prompt_2_turn()])
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Callbacks.Silent, KeptNotes, SessionStore.Memory, ScriptedCli(move steps, answer_text("{}")) } {
+        with_client(opted_in()) { mut client => {
+            client.query("start a background agent")?
+            assert answer_seen(mut client)? == ["init", "assistant:Launching background agent", "task_started", "result:LAUNCHED"]
+            client.query("prompt 2")?
+            assert last_of(answer_seen(mut client)?) == "result:BACKGROUND_FOLLOWUP"
+        } }?
+    }
+}
+
+test "receive_response_background: test_waits_for_idle_after_background_turn" {
+    let steps = in_order([prompted(), running(), launch_turn(), background_turn(), idle(), prompted(), running(), prompt_2_turn(), idle()])
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.Log.Null, Callbacks.Silent, KeptNotes, std.sys.Clock.Test } {
+            provide { SessionStore.Memory, ScriptedCli(move steps, answer_text("{}")) } {
+                with_client(opted_in()) { mut client => {
+                    client.query("start a background agent")?
+                    assert answer_seen(mut client)? == [
+                        "init", "assistant:Launching background agent", "task_started", "result:LAUNCHED",
+                        "task_notification", "init", "assistant:The background agent found X", "result:BACKGROUND_FOLLOWUP",
+                    ]
+                    client.query("prompt 2")?
+                    assert answer_seen(mut client)? == ["init", "assistant:Answer to prompt 2", "result:ANSWER_2"]
+                    assert drain(mut client)?.is_empty()
+                } }?
+            }
+        }
+    }
+}
+
+test "receive_response_background: test_idle_just_before_the_owed_turns_result" {
+    let background = background_turn()
+    let answer = prompt_2_turn()
+    let steps = in_order([
+        prompted(), running(), launch_turn(), start_of(background), idle(), background.slice(3, 4),
+        prompted(), running(), start_of(answer), idle(), answer.slice(2, 3),
+    ])
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Callbacks.Silent, KeptNotes, SessionStore.Memory, ScriptedCli(move steps, answer_text("{}")) } {
+        with_client(opted_in()) { mut client => {
+            client.query("start a background agent")?
+            let got = answer_seen(mut client)?
+            assert got[3] == "result:LAUNCHED"
+            assert last_of(got) == "result:BACKGROUND_FOLLOWUP"
+            client.query("prompt 2")?
+            assert last_of(answer_seen(mut client)?) == "result:ANSWER_2"
+        } }?
+    }
+}
+
+test "receive_response_background: test_a_shell_notification_while_idle_does_not_end_the_wait" {
+    let steps = in_order([running(), launch_turn(), [.Say(TASK_NOTIFICATION.clone()), .Say(INIT.clone())], idle(), [.Say(SHELL_NOTIFICATION.clone()), says("The background agent found X"), ends("BACKGROUND_FOLLOWUP", BACKGROUND_ORIGIN)]])
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (seen, _) = ask_once(steps, opted_in())?
+        assert seen.slice(4, seen.len()) == ["task_notification", "init", "task_notification", "assistant:The background agent found X", "result:BACKGROUND_FOLLOWUP"]
+    }
+}
+
+test "receive_response_background: test_a_shell_that_finishes_after_idle_is_left_for_the_next_read" {
+    let steps = in_order([
+        prompted(), running(), [.Say(INIT.clone()), ends("STARTED_TESTS")], idle(), [.Pause(50), .Say(SHELL_NOTIFICATION.clone())],
+        running(), [.Say(INIT.clone()), says("The tests passed"), ends("SHELL_FOLLOWUP", BACKGROUND_ORIGIN)], idle(),
+    ])
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Callbacks.Silent, KeptNotes, SessionStore.Memory, ScriptedCli(move steps, answer_text("{}")) } {
+        with_client(opted_in()) { mut client => {
+            client.query("run the tests in the background")?
+            assert answer_seen(mut client)? == ["init", "result:STARTED_TESTS"]
+            assert answer_seen(mut client)? == ["task_notification", "init", "assistant:The tests passed", "result:SHELL_FOLLOWUP"]
+        } }?
+    }
+}
+
+test "receive_response_background: test_returns_at_result_when_already_idle" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (seen, took) = ask_once(in_order([running(), [.Say(INIT.clone())], idle(), [ends("DONE"), .Pause(500), .Say(INIT.clone())]]), opted_in())?
+        assert seen == ["init", "result:DONE"]
+        assert took < 300
+    }
+}
+
+test "receive_response_background: test_trailing_idle_is_consumed_and_a_stale_one_is_ignored" {
+    let steps = in_order([
+        prompted(), running(), [.Say(INIT.clone()), ends("ONE")], idle(),
+        prompted(), running(), [.Say(INIT.clone()), ends("TWO")], idle(),
+        prompted(), running(), prompt_2_turn(), idle(),
+    ])
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Callbacks.Silent, KeptNotes, SessionStore.Memory, ScriptedCli(move steps, answer_text("{}")) } {
+        with_client(opted_in()) { mut client => {
+            client.query("one")?
+            assert answer_seen(mut client)? == ["init", "result:ONE"]
+            client.query("two")?
+            assert first_result(mut client)? == ["init", "result:TWO"]
+            client.query("prompt 2")?
+            assert answer_seen(mut client)? == ["init", "assistant:Answer to prompt 2", "result:ANSWER_2"]
+        } }?
+    }
+}
+
+test "receive_response_background: test_off_by_default_stops_at_the_first_result" {
+    let steps = in_order([prompted(), running(), launch_turn(), background_turn(), idle()])
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.Log.Null, Callbacks.Silent, KeptNotes, std.sys.Clock.Test } {
+            provide { SessionStore.Memory, ScriptedCli(move steps, answer_text("{}")) } {
+                with_client(Options {}) { mut client => {
+                    client.query("start a background agent")?
+                    assert answer_seen(mut client)? == ["init", "assistant:Launching background agent", "task_started", "result:LAUNCHED"]
+                    assert answer_seen(mut client)? == ["task_notification", "init", "assistant:The background agent found X", "result:BACKGROUND_FOLLOWUP"]
+                    assert drain(mut client)?.is_empty()
+                } }?
+            }
+        }
+    }
+}
+
+test "receive_response_background: test_off_by_default_stops_at_the_first_result_with_state_events_on" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (seen, _) = ask_once(in_order([[session_state("running", true)], launch_turn(), background_turn(), [session_state("idle", true)]]), Options {})?
+        assert seen == ["state:running", "init", "assistant:Launching background agent", "task_started", "result:LAUNCHED"]
+    }
+}
+
+test "receive_response_background: test_off_by_default_writes_prompts_unchanged" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Callbacks.Silent, KeptNotes, SessionStore.Memory, ScriptedCli([], answer_text("{}")) } {
+        with_client(Options {}) { mut client => {
+            client.query("hi")?
+            client.query_message(value(r#"{"type":"user","message":{"role":"user","content":"x"},"parent_tool_use_id":null}"#)?)?
+        } }?
+        let written: Vec<str> = [p.encode() for p in prompts_sent()]
+        assert written == [
+            r#"{"type":"user","message":{"role":"user","content":"hi"},"parent_tool_use_id":null,"session_id":"default"}"#,
+            r#"{"type":"user","message":{"role":"user","content":"x"},"parent_tool_use_id":null,"session_id":"default"}"#,
+        ]
+    }
+}
+
+test "receive_response_background: test_off_by_default_the_reader_drops_host_only_frames" {
+    let steps = in_order([prompted(), running(), [.Say(INIT.clone()), ends("ONE")], idle()])
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.Log.Null, Callbacks.Silent, KeptNotes, std.sys.Clock.Test } {
+            provide { SessionStore.Memory, ScriptedCli(move steps, answer_text("{}")) } {
+                with_client(Options {}) { mut client => {
+                    client.query("one")?
+                    let types: Vec<str> = []
+                    while next_frame(mut client, .Some(200_000_000))? is .Some(frame) { types.push(json_str_field(frame, "type") ?? "") }
+                    assert types == ["system", "result"]
+                } }?
+            }
+        }
+    }
+}
+
+test "receive_response_background: test_state_frames_hidden_unless_caller_opted_in" {
+    let steps = in_order([
+        prompted(), running(), [.Say(INIT.clone()), ends("ONE")], idle(),
+        prompted(), [session_state("running", true), .Say(INIT.clone()), ends("TWO"), session_state("idle", true)],
+    ])
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Callbacks.Silent, KeptNotes, SessionStore.Memory, ScriptedCli(move steps, answer_text("{}")) } {
+        with_client(opted_in()) { mut client => {
+            client.query("one")?
+            assert answer_seen(mut client)? == ["init", "result:ONE"]
+            client.query("two")?
+            assert answer_seen(mut client)? == ["state:running", "init", "result:TWO", "state:idle"]
+        } }?
+    }
+}
+
+test "receive_response_background: test_receive_messages_hides_host_only_frames" {
+    let steps = in_order([prompted(), running(), [.Say(INIT.clone()), ends("ONE")], idle(), [.Exit]])
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Callbacks.Silent, KeptNotes, SessionStore.Memory, ScriptedCli(move steps, answer_text("{}")) } {
+        with_client(opted_in()) { mut client => {
+            client.query("one")?
+            let seen: Vec<str> = []
+            while client.receive()? is .Some(message) { seen.push(describe(message)) }
+            assert seen == ["init", "result:ONE"]
+        } }?
+    }
+}
+
+test "receive_response_background: test_back_to_back_prompts_each_get_their_own_response" {
+    let steps = in_order([prompted(), running(), [.Say(INIT.clone()), says("a1"), ends("A")], prompted(), [.Say(INIT.clone()), says("b1"), ends("B")], idle()])
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Callbacks.Silent, KeptNotes, SessionStore.Memory, ScriptedCli(move steps, answer_text("{}")) } {
+        with_client(opted_in()) { mut client => {
+            client.query("a")?
+            client.query("b")?
+            assert answer_seen(mut client)? == ["init", "assistant:a1", "result:A"]
+            assert answer_seen(mut client)? == ["init", "assistant:b1", "result:B"]
+        } }?
+    }
+}
+
+test "receive_response_background: test_result_with_queued_turns_ends_the_response" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (seen, _) = ask_once(in_order([running(), [.Say(INIT.clone()), ends("A", "\"queued_turn_count\":1"), .Say(INIT.clone()), ends("B")], idle()]), opted_in())?
+        assert seen == ["init", "result:A"]
+    }
+}
+
+test "receive_response_background: test_prompt_sent_from_the_loop_body_ends_the_wait" {
+    let steps = in_order([prompted(), running(), launch_turn(), prompted(), background_turn(), prompt_2_turn(), idle()])
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Callbacks.Silent, KeptNotes, SessionStore.Memory, ScriptedCli(move steps, answer_text("{}")) } {
+        with_client(opted_in()) { mut client => {
+            client.query("start a background agent")?
+            let first: Vec<str> = []
+            let answer = client.receive_response()
+            while answer.next(mut client)? is .Some(message) {
+                first.push(describe(message))
+                if message is .Result(_) { client.query("prompt 2")? }
+            }
+            assert last_of(first) == "result:LAUNCHED"
+            assert results_of(answer_seen(mut client)?) == ["result:BACKGROUND_FOLLOWUP", "result:ANSWER_2"]
+        } }?
+    }
+}
+
+test "receive_response_background: test_background_result_ahead_of_the_callers_answer_is_read_through" {
+    let steps = in_order([prompted(), running(), launch_turn(), prompted(), background_turn("\"queued_turn_count\":1"), prompt_2_turn(), idle()])
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Callbacks.Silent, KeptNotes, SessionStore.Memory, ScriptedCli(move steps, answer_text("{}")) } {
+        with_client(opted_in()) { mut client => {
+            client.query("start a background agent")?
+            assert last_of(first_result(mut client)?) == "result:LAUNCHED"
+            client.query("prompt 2")?
+            assert results_of(answer_seen(mut client)?) == ["result:BACKGROUND_FOLLOWUP", "result:ANSWER_2"]
+        } }?
+    }
+}
+
+test "receive_response_background: test_idle_left_over_from_a_background_turn_does_not_end_the_next_call" {
+    let steps = in_order([prompted(), running(), launch_turn(names([0])), background_turn(), idle(), prompted(), running(), prompt_2_turn(names([1])), idle()])
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Callbacks.Silent, KeptNotes, SessionStore.Memory, ScriptedCli(move steps, answer_text("{}")) } {
+        with_client(opted_in()) { mut client => {
+            client.query("start a background agent")?
+            assert last_of(first_result(mut client)?) == "result:LAUNCHED"
+            client.query("prompt 2")?
+            assert results_of(answer_seen(mut client)?) == ["result:BACKGROUND_FOLLOWUP", "result:ANSWER_2"]
+        } }?
+    }
+}
+
+test "receive_response_background: test_a_result_naming_no_prompt_after_idle_does_not_stall_the_call" {
+    let steps = in_order([prompted(), running(), [.Say(INIT.clone()), ends("A", names([0]))], idle(), prompted(), idle(), [ends("NAMES_NO_PROMPT")]])
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.Log.Null, Callbacks.Silent, KeptNotes, std.sys.Clock.Test } {
+            provide { SessionStore.Memory, ScriptedCli(move steps, answer_text("{}")) } {
+                with_client(opted_in()) { mut client => {
+                    client.query("a")?
+                    assert last_of(answer_seen(mut client)?) == "result:A"
+                    client.query("b")?
+                    assert last_of(answer_seen(mut client)?) == "result:NAMES_NO_PROMPT"
+                    assert std.sys.Clock.now() <= IDLE_GRACE_MS * 1_000_000
+                } }?
+            }
+        }
+    }
+}
+
+test "receive_response_background: test_coalesced_prompts_still_keep_background_results_out_of_answers" {
+    let steps = in_order([
+        prompted(), running(), [.Say(INIT.clone()), ends("A+B")], prompted(),
+        prompted(), running(), launch_turn(), background_turn(),
+        prompted(), prompt_2_turn(), idle(),
+    ])
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Callbacks.Silent, KeptNotes, SessionStore.Memory, ScriptedCli(move steps, answer_text("{}")) } {
+        with_client(opted_in()) { mut client => {
+            client.query("a")?
+            client.query("b")?
+            assert answer_seen(mut client)? == ["init", "result:A+B"]
+            client.query("start a background agent")?
+            assert last_of(answer_seen(mut client)?) == "result:LAUNCHED"
+            client.query("prompt 2")?
+            assert results_of(answer_seen(mut client)?) == ["result:BACKGROUND_FOLLOWUP", "result:ANSWER_2"]
+        } }?
+    }
+}
+
+test "receive_response_background: test_idle_after_coalesced_prompts_resets_the_count" {
+    let steps = in_order([
+        prompted(), running(), [.Say(INIT.clone()), ends("A+B")], idle(), prompted(),
+        prompted(), running(), launch_turn(), background_turn(), idle(),
+    ])
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.Log.Null, Callbacks.Silent, KeptNotes, std.sys.Clock.Test } {
+            provide { SessionStore.Memory, ScriptedCli(move steps, answer_text("{}")) } {
+                with_client(opted_in()) { mut client => {
+                    client.query("a")?
+                    client.query("b")?
+                    assert answer_seen(mut client)? == ["init", "result:A+B"]
+                    assert drain(mut client)?.is_empty()
+                    client.query("start a background agent")?
+                    assert last_of(answer_seen(mut client)?) == "result:BACKGROUND_FOLLOWUP"
+                } }?
+            }
+        }
+    }
+}
+
+test "receive_response_background: test_merged_batch_answers_every_prompt_it_lists" {
+    let steps = in_order([
+        prompted(), running(), [.Say(INIT.clone())], prompted(), [ends("A+B", "\"user_message_uuid\":\"$$PROMPT1\",${names([0, 1])}")], idle(),
+        prompted(), running(), launch_turn(names([2])), background_turn(), idle(),
+    ])
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Callbacks.Silent, KeptNotes, SessionStore.Memory, ScriptedCli(move steps, answer_text("{}")) } {
+        with_client(opted_in()) { mut client => {
+            client.query("a")?
+            client.query("b")?
+            assert answer_seen(mut client)? == ["init", "result:A+B"]
+            client.query("start a background agent")?
+            assert last_of(answer_seen(mut client)?) == "result:BACKGROUND_FOLLOWUP"
+        } }?
+    }
+}
+
+test "receive_response_background: test_prompt_folded_into_a_background_turn_counts_as_answered" {
+    let steps = in_order([
+        prompted(), running(), launch_turn(), prompted(), background_turn(names([1])), idle(),
+        prompted(), running(), launch_turn(names([2])), background_turn(), idle(),
+    ])
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Callbacks.Silent, KeptNotes, SessionStore.Memory, ScriptedCli(move steps, answer_text("{}")) } {
+        with_client(opted_in()) { mut client => {
+            client.query("start a background agent")?
+            assert last_of(first_result(mut client)?) == "result:LAUNCHED"
+            client.query("prompt 2, taken in by the background turn")?
+            assert last_of(answer_seen(mut client)?) == "result:BACKGROUND_FOLLOWUP"
+            client.query("start another background agent")?
+            assert last_of(answer_seen(mut client)?) == "result:BACKGROUND_FOLLOWUP"
+        } }?
+    }
+}
+
+test "receive_response_background: test_prompts_carry_a_uuid_and_a_callers_uuid_is_kept" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Callbacks.Silent, KeptNotes, SessionStore.Memory, ScriptedCli([], answer_text("{}")) } {
+        with_client(opted_in()) { mut client => {
+            client.query("hi")?
+            client.query_message(json_with(user_message("x", ""), "uuid", json_str("mine")))?
+            assert PromptLedger.waiting(client.prompts) == 2
+        } }?
+        let prompts = prompts_sent()
+        assert (json_str_field(prompts[0], "uuid") ?? "").len() == 36
+        assert dig(prompts[1], "uuid") == json_str("mine")
+    }
+}
+
+test "receive_response_background: test_an_empty_uuid_is_replaced" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Callbacks.Silent, KeptNotes, SessionStore.Memory, ScriptedCli([], answer_text("{}")) } {
+        with_client(opted_in()) { mut client => client.query_message(json_with(user_message("x", ""), "uuid", json_str("")))? }?
+        assert (json_str_field(prompts_sent()[0], "uuid") ?? "").len() == 36
+    }
+}
+
+test "receive_response_background: test_only_user_messages_count_as_prompts" {
+    let other = value(r#"{"type":"keep_alive","session_id":"sess-1"}"#)?
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Callbacks.Silent, KeptNotes, SessionStore.Memory, ScriptedCli([], answer_text("{}")) } {
+        with_client(opted_in()) { mut client => {
+            client.query_message(other)?
+            assert PromptLedger.waiting(client.prompts) == 0
+        } }?
+        assert of_type(ScriptControl.sent(), "keep_alive") == [other.clone()]
+    }
+}
+
+test "receive_response_background: test_prompt_sent_ends_a_call_made_only_to_read_background_results" {
+    let steps = in_order([prompted(), running(), launch_turn(), [.Pause(50)], background_turn(), prompted(), prompt_2_turn(), idle()])
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Callbacks.Silent, KeptNotes, SessionStore.Memory, ScriptedCli(move steps, answer_text("{}")) } {
+        with_client(opted_in()) { mut client => {
+            client.query("start a background agent")?
+            assert last_of(first_result(mut client)?) == "result:LAUNCHED"
+            let background = client.receive_response()
+            assert last_of(read_until(mut client, mut background, "result:BACKGROUND_FOLLOWUP")?) == "result:BACKGROUND_FOLLOWUP"
+            client.query("prompt 2")?
+            assert background.next(mut client)?.is_none()
+            assert last_of(answer_seen(mut client)?) == "result:ANSWER_2"
+        } }?
+    }
+}
+
+test "receive_response_background: test_draining_after_an_interrupt_between_turns_ends_at_idle" {
+    for drain_first in [true, false] {
+        let steps = in_order([
+            prompted(), running(), launch_turn(names([0])),
+            [.Await("interrupt"), answered(), .Say(TASK_NOTIFICATION.replace("completed", "stopped"))], idle(),
+            prompted(), running(), prompt_2_turn(names([1])),
+        ])
+        provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Callbacks.Silent, KeptNotes, SessionStore.Memory, ScriptedCli(move steps, answer_text("{}")) } {
+            with_client(opted_in()) { mut client => {
+                client.query("start a background agent")?
+                assert last_of(first_result(mut client)?) == "result:LAUNCHED"
+                client.interrupt()?
+                if drain_first { assert answer_seen(mut client)? == ["task_notification"] }
+                client.query("prompt 2")?
+                assert last_of(first_result(mut client)?) == "result:ANSWER_2"
+            } }?
+        }
+    }
+}
+
+test "receive_response_background: test_idle_in_an_open_turn_gets_a_short_grace" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (seen, took) = ask_once(in_order([running(), launch_turn(), [.Say(TASK_NOTIFICATION.clone()), .Say(INIT.clone())], idle()]), opted_in())?
+        assert last_of(seen) == "init"
+        assert took == IDLE_GRACE_MS
+    }
+}
+
+test "receive_response_background: test_only_session_state_frames_are_hidden_as_host_only" {
+    let steps = in_order([running(), [.Say(INIT.clone()), .Say(r#"{"type":"system","subtype":"other","sdk_host_only":true}"#), ends("ONE")], idle(), [.Exit]])
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for options in [Options {}, opted_in()] {
+            let (seen, _) = ask_once(steps, options)?
+            assert seen == ["init", "other", "result:ONE"]
+        }
+    }
+}
+
+test "receive_response_background: test_ceiling_ends_the_wait_when_idle_never_comes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (seen, took) = ask_once(in_order([running(), [.Say(INIT.clone()), ends("ONE")]]), opted_in("50"))?
+        assert last_of(seen) == "result:ONE"
+        assert took == 50
+    }
+}
+
+test "receive_response_background: test_idle_in_an_open_turn_without_its_result_is_bounded" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (seen, took) = ask_once(in_order([running(), launch_turn(), [.Say(TASK_NOTIFICATION.clone()), .Say(INIT.clone())], idle()]), opted_in("50"))?
+        assert last_of(seen) == "init"
+        assert took == 50
+    }
+}
+
+test "receive_response_background: test_ceiling_counts_only_the_wait_between_turns" {
+    let steps = in_order([
+        running(), launch_turn(), [.Pause(50), .Say(TASK_NOTIFICATION.clone()), .Say(INIT.clone()), .Pause(300), says("The background agent found X"), ends("BACKGROUND_FOLLOWUP", BACKGROUND_ORIGIN)],
+        [session_state("requires_action"), .Pause(300)], running(), [.Say(INIT.clone()), ends("SECOND_FOLLOWUP", BACKGROUND_ORIGIN)], idle(),
+    ])
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (seen, _) = ask_once(steps, opted_in("100"))?
+        assert results_of(seen) == ["result:LAUNCHED", "result:BACKGROUND_FOLLOWUP", "result:SECOND_FOLLOWUP"]
+    }
+}
+
+test "receive_response_background: test_ceiling_zero_waits_without_limit" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Longer than the default ceiling.
+        let (seen, _) = ask_once(in_order([running(), launch_turn(), [.Pause(700_000)], background_turn(), idle()]), opted_in("0"))?
+        assert last_of(seen) == "result:BACKGROUND_FOLLOWUP"
+    }
+}
+
+test "receive_response_background: test_stream_end_during_the_wait_returns_at_once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (seen, took) = ask_once(in_order([running(), launch_turn(), [.Exit]]), opted_in())?
+        assert last_of(seen) == "result:LAUNCHED"
+        assert took < 1_000
+    }
+}
+
+/// What a reader sees before the answer fails, and how it fails.
+priv fn ask_until_failure(steps: Vec<Step>) -> (Vec<str>, str, bool) needs { std.sys.Host, std.tasks.Tasks } fails { Error } {
+    let script = in_order([prompted(), steps.clone()])
+    let seen: Vec<str> = []
+    let why = ""
+    let is_result = false
+    provide { std.Log.Null, Callbacks.Silent, KeptNotes, SessionStore.Memory, ScriptedCli(move script, answer_text("{}")) } {
+        with_client(opted_in()) { mut client => {
+            client.query("hi")?
+            let answer = client.receive_response()
+            loop {
+                let next = try answer.next(mut client)
+                match next {
+                    .Ok(.Some(message)) => seen.push(describe(message)),
+                    .Ok(.None) => break,
+                    .Err(e) => {
+                        why = e.text()
+                        is_result = e is .Result(_)
+                        break
+                    },
+                }
+            }
+        } }?
+    }
+    (seen, why, is_result)
+}
+
+test "receive_response_background: test_cli_exit_after_error_result_during_the_wait_raises_result_error" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let failed = r#"{"type":"result","subtype":"success","duration_ms":1,"duration_api_ms":1,"is_error":true,"num_turns":1,"session_id":"sess-1","result":"API Error: overloaded","total_cost_usd":0.0}"#
+        let (seen, why, is_result) = ask_until_failure(in_order([running(), [.Say(INIT.clone()), .Say(failed), exit_1()]]))?
+        assert seen == ["init", "result:API Error: overloaded"]
+        assert is_result
+        assert why.contains("overloaded")
+    }
+}
+
+test "receive_response_background: test_error_during_the_wait_is_raised" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (seen, why, _) = ask_until_failure(in_order([running(), launch_turn(), [.Break(.Failed { message: "CLI crashed" })]]))?
+        assert last_of(seen) == "result:LAUNCHED"
+        assert why.contains("CLI crashed")
+    }
+}
+
+test "receive_response_background: test_subagent_text_does_not_count_as_a_new_turn" {
+    let progress = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"subagent progress"}],"model":"m"},"parent_tool_use_id":"toolu_1","session_id":"sess-1"}"#
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (seen, _) = ask_once(in_order([running(), launch_turn(), [.Say(progress)], idle(), prompt_2_turn()]), opted_in())?
+        assert seen.slice(3, seen.len()) == ["result:LAUNCHED", "assistant:subagent progress"]
+    }
+}
+
+test "receive_response_background: test_waits_for_idle_with_results_that_name_their_prompts" {
+    let steps = in_order([prompted(), running(), launch_turn(names([0])), background_turn(), idle(), prompted(), running(), prompt_2_turn(names([1])), idle()])
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Callbacks.Silent, KeptNotes, SessionStore.Memory, ScriptedCli(move steps, answer_text("{}")) } {
+        with_client(opted_in()) { mut client => {
+            client.query("start a background agent")?
+            assert results_of(answer_seen(mut client)?) == ["result:LAUNCHED", "result:BACKGROUND_FOLLOWUP"]
+            client.query("prompt 2")?
+            assert last_of(answer_seen(mut client)?) == "result:ANSWER_2"
+        } }?
+    }
+}
+
+test "receive_response_background: test_a_stale_idle_does_not_count_a_later_prompt_as_answered" {
+    let steps = in_order([
+        prompted(), running(), [.Say(INIT.clone()), ends("A", names([0]))], idle(),
+        prompted(), running(), launch_turn(names([1])), [.Pause(50)], background_turn(),
+        prompted(), prompt_2_turn(names([2])), idle(),
+    ])
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Callbacks.Silent, KeptNotes, SessionStore.Memory, ScriptedCli(move steps, answer_text("{}")) } {
+        with_client(opted_in()) { mut client => {
+            client.query("a")?
+            client.query("start a background agent")?
+            assert answer_seen(mut client)? == ["init", "result:A"]
+            let answer = client.receive_response()
+            assert last_of(read_until(mut client, mut answer, "result:LAUNCHED")?) == "result:LAUNCHED"
+            client.query("prompt 2")?
+            assert answer.next(mut client)?.is_none()
+            assert results_of(answer_seen(mut client)?) == ["result:BACKGROUND_FOLLOWUP", "result:ANSWER_2"]
+        } }?
+    }
+}
+
+test "receive_response_background: test_a_result_that_names_other_prompts_does_not_answer_ours" {
+    let steps = in_order([prompted(), running(), [.Say(INIT.clone()), ends("NOT_OURS", r#""user_message_uuids":["someone-else"]"#), .Say(INIT.clone()), ends("OURS", names([0]))], idle()])
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Callbacks.Silent, KeptNotes, SessionStore.Memory, ScriptedCli(move steps, answer_text("{}")) } {
+        with_client(opted_in()) { mut client => {
+            client.query("hi")?
+            assert results_of(answer_seen(mut client)?) == ["result:NOT_OURS", "result:OURS"]
+            assert PromptLedger.waiting(client.prompts) == 0
+        } }?
+    }
+}
+
+priv fn pending_ids(client: Client) -> Vec<str> { [p.id.clone() for p in client.prompts.pending] }
+
+test "receive_response_background: test_a_result_naming_one_prompt_in_user_message_uuid_answers_it" {
+    let steps = in_order([prompted(), running(), prompted(), [.Say(INIT.clone()), ends("B", "\"user_message_uuid\":\"$$PROMPT1\"")]])
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Callbacks.Silent, KeptNotes, SessionStore.Memory, ScriptedCli(move steps, answer_text("{}")) } {
+        with_client(opted_in()) { mut client => {
+            client.query("a")?
+            client.query("b")?
+            let first = pending_ids(client)
+            assert first_result(mut client)? == ["init", "result:B"]
+            assert pending_ids(client) == [first[0].clone()]
+        } }?
+    }
+}
+
+test "receive_response_background: test_once_results_list_prompts_a_result_listing_none_answers_none" {
+    let steps = in_order([prompted(), running(), prompted(), [.Say(INIT.clone()), ends("A", names([0])), .Say(INIT.clone()), ends("UNLISTED")]])
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Callbacks.Silent, KeptNotes, SessionStore.Memory, ScriptedCli(move steps, answer_text("{}")) } {
+        with_client(opted_in()) { mut client => {
+            client.query("a")?
+            client.query("b")?
+            let second = pending_ids(client)[1].clone()
+            assert first_result(mut client)? == ["init", "result:A"]
+            assert first_result(mut client)? == ["init", "result:UNLISTED"]
+            assert pending_ids(client) == [second]
+        } }?
+    }
+}
+
+/// The CLI is through with a prompt.
+priv fn done_with(prompt: u64, how: str) -> Vec<Step> { [.Say("{\"type\":\"command_lifecycle\",\"command_uuid\":\"$$PROMPT$prompt\",\"state\":\"$how\",\"uuid\":\"c\",\"session_id\":\"sess-1\"}")] }
+
+test "receive_response_background: test_a_prompt_blocked_during_a_turn_does_not_stop_the_wait" {
+    let launch = launch_turn(names([0]))
+    let steps = in_order([
+        prompted(), running(), [.Say(INIT.clone())],
+        prompted(), done_with(1, "completed"), launch.slice(1, 4), done_with(0, "completed"), background_turn(), idle(),
+    ])
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Callbacks.Silent, KeptNotes, SessionStore.Memory, ScriptedCli(move steps, answer_text("{}")) } {
+        with_client(opted_in()) { mut client => {
+            client.query("start a background agent")?
+            client.query("blocked")?
+            assert results_of(answer_seen(mut client)?) == ["result:LAUNCHED", "result:BACKGROUND_FOLLOWUP"]
+        } }?
+    }
+}
+
+test "receive_response_background: test_an_interrupted_turn_naming_no_prompt_does_not_stop_later_waits" {
+    let interrupted: Vec<Step> = [
+        session_state("running"), .Say(INIT.clone()),
+        .Say(r#"{"type":"result","subtype":"error_during_execution","duration_ms":1,"duration_api_ms":1,"is_error":true,"num_turns":1,"session_id":"sess-1","result":"","total_cost_usd":0.0}"#),
+    ]
+    let steps = in_order([
+        prompted(), running(), [.Say(INIT.clone()), ends("A", names([0]))], idle(),
+        prompted(), interrupted.clone(), done_with(1, "cancelled"), idle(),
+        prompted(), running(), launch_turn(names([2])), background_turn(), idle(),
+        prompted(), interrupted.clone(), done_with(3, "cancelled"), idle(),
+    ])
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.Log.Null, Callbacks.Silent, KeptNotes, std.sys.Clock.Test } {
+            provide { SessionStore.Memory, ScriptedCli(move steps, answer_text("{}")) } {
+                with_client(opted_in()) { mut client => {
+                    client.query("a")?
+                    let _ = answer_seen(mut client)?
+                    client.query("to be interrupted")?
+                    assert first_result(mut client)? == ["init", "result:"]
+                    client.query("start a background agent")?
+                    assert results_of(answer_seen(mut client)?) == ["result:LAUNCHED", "result:BACKGROUND_FOLLOWUP"]
+                    client.query("to be interrupted")?
+                    assert answer_seen(mut client)? == ["init", "result:"]
+                    assert std.sys.Clock.now() < 2_000_000_000
+                } }?
+            }
+        }
+    }
+}
+
+test "receive_response_background: test_malformed_prompt_lists_are_ignored" {
+    let steps = in_order([running(), [.Say(INIT.clone()), ends("A", r#""user_message_uuids":[{"x":1},[2],"$PROMPT0","$PROMPT0"]"#)], idle()])
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for options in [Options {}, opted_in()] {
+            let (seen, _) = ask_once(steps, options)?
+            assert seen == ["init", "result:A"]
+        }
+    }
+}
+
+test "receive_response_background: test_a_background_agent_still_running_outlasts_the_ceiling" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (seen, _) = ask_once(in_order([running(), launch_turn(), [.Pause(300)], background_turn(), idle()]), opted_in("50"))?
+        assert last_of(seen) == "result:BACKGROUND_FOLLOWUP"
+    }
+}
+
+test "receive_response_background: test_an_agent_that_outlasts_the_ceiling_gets_a_full_ceiling_after_it" {
+    let steps = in_order([running(), launch_turn(), [.Pause(900), .Say(TASK_NOTIFICATION.clone()), .Pause(300), .Say(INIT.clone()), says("The background agent found X"), ends("BACKGROUND_FOLLOWUP", BACKGROUND_ORIGIN)], idle()])
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (seen, _) = ask_once(steps, opted_in("500"))?
+        assert last_of(seen) == "result:BACKGROUND_FOLLOWUP"
+    }
+}
+
+test "receive_response_background: test_the_ceiling_starts_over_when_the_last_agent_finishes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (seen, took) = ask_once(in_order([running(), launch_turn(), [.Pause(200), .Say(TASK_NOTIFICATION.clone())]]), opted_in("100"))?
+        assert last_of(seen) == "task_notification"
+        assert took == 300
+    }
+}
+
+test "receive_response_background: test_the_ceiling_waits_while_a_permission_request_is_open" {
+    let steps = in_order([running(), [.Say(INIT.clone()), session_state("requires_action"), ends("ASKED"), .Pause(300)], running(), [.Say(INIT.clone()), ends("AFTER_ANSWER", BACKGROUND_ORIGIN)], idle()])
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (seen, _) = ask_once(steps, opted_in("50"))?
+        assert results_of(seen) == ["result:ASKED", "result:AFTER_ANSWER"]
+    }
+}
+
+/// What `next_frame` gives within five seconds, and after how many milliseconds.
+priv fn wait_for_frame(steps: Vec<Step>) -> (Option<std.json.Value>, u64) needs { std.sys.Host, std.tasks.Tasks } fails { Error } {
+    let script = steps.clone()
+    let got: Option<std.json.Value> = .None
+    let took: u64 = 0
+    provide { std.Log.Null, Callbacks.Silent, KeptNotes, std.sys.Clock.Test } {
+        provide { SessionStore.Memory, ScriptedCli(move script, answer_text("{}")) } {
+            with_client(Options {}) { mut client => {
+                got = next_frame(mut client, .Some(5_000_000_000))?
+                took = std.sys.Clock.now() / 1_000_000
+            } }?
+        }
+    }
+    (got, took)
+}
+
+test "receive_response_background: test_receive_frame_with_deadline_wakes_for_each_frame" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (got, took) = wait_for_frame([.Pause(1_000), .Say(INIT.clone())])?
+        assert got == .Some(value(INIT)?)
+        assert took == 1_000
+    }
+}
+
+test "receive_response_background: test_receive_frame_with_deadline_ends_when_closed_while_parked" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (got, took) = wait_for_frame([.Pause(1_000), .Exit])?
+        assert got.is_none()
+        assert took == 1_000
+    }
+}
+
+test "receive_response_background: test_run_end_ceiling_seconds" {
+    let cases: Vec<(str, u64)> = [("", 600_000), ("1500", 1_500), ("0", 0), ("-5", 600_000), ("soon", 600_000)]
+    for (text, expected) in cases {
+        let environment = if text.is_empty() { str_map([]) } else { str_map([(CEILING_VARIABLE.clone(), text.clone())]) }
+        assert run_end_ceiling_ms(Options {}, environment) == expected
+    }
+}
+
+test "receive_response_background: test_subprocess_transport_asks_for_session_state" {
+    let name = "CLAUDE_CODE_SDK_READS_SESSION_STATE"
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        assert passed_environment(Options {}, Map.new())?.lookup(name) == .Some("1")
+        assert passed_environment(Options { env: str_map([(name.clone(), "0")]) }, Map.new())?.lookup(name) == .Some("0")
+    }
+}

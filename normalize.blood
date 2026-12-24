@@ -1,0 +1,127 @@
+namespace claude_agents
+
+/// The Unicode normal forms the SDK needs: `Composed` is NFC, which names of folders are compared in,
+/// and `Compatible` is NFKC, which also folds letters that only look different.
+@derive(Copy, Eq)
+priv enum NormalForm { Composed, Compatible }
+
+priv fn normalize(text: str, form: NormalForm) -> str {
+    if is_ascii(text) { return text.clone() }
+    let scalars: Vec<u32> = []
+    for c in text.chars() { push_decomposed(mut scalars, c, form) }
+    order_marks(mut scalars)
+    let out = ""
+    for c in composed(scalars) { out.push_char(std.text.Char(c)) }
+    out
+}
+
+priv fn is_ascii(text: str) -> bool {
+    for i in 0..text.len() { if text.byte(i) >= 128 { return false } }
+    true
+}
+
+/// Whether `c` is a format character, for private use or unassigned: nothing a reader would see.
+priv fn is_unseen(c: u32) -> bool { range_at(UNSEEN, 8, c).is_some() }
+
+priv fn digits_at(table: str, at: u64, width: u64) -> u32 {
+    let n: u32 = 0
+    for i in at..at + width { n = n * 64 + (table.byte(i) - 48).to_u32() }
+    n
+}
+
+/// Where the last row starts whose first number is at most `key`.
+priv fn row_at(table: str, width: u64, key: u32) -> Option<u64> {
+    let low: u64 = 0
+    let high = table.len() / width
+    while low < high {
+        let middle = (low + high) / 2
+        if digits_at(table, middle * width, 4) <= key { low = middle + 1 } else { high = middle }
+    }
+    if low == 0 { .None } else { .Some((low - 1) * width) }
+}
+
+/// The row of `table` whose range, its first two numbers, holds `key`.
+priv fn range_at(table: str, width: u64, key: u32) -> Option<u64> {
+    let .Some(at) = row_at(table, width, key) else { return .None }
+    if digits_at(table, at + 4, 4) >= key { .Some(at) } else { .None }
+}
+
+priv fn combining_class(c: u32) -> u32 {
+    if range_at(COMBINING_CLASSES, 10, c) is .Some(at) { digits_at(COMBINING_CLASSES, at + 8, 2) } else { 0 }
+}
+
+priv const SYLLABLES: u32 = 0xAC00
+priv const LEADS: u32 = 0x1100
+priv const VOWELS: u32 = 0x1161
+priv const TAILS: u32 = 0x11A7
+priv const VOWEL_COUNT: u32 = 21
+priv const TAIL_COUNT: u32 = 28
+priv const SYLLABLE_COUNT: u32 = 11_172
+
+priv fn push_decomposed(mut out: Vec<u32>, c: u32, form: NormalForm) {
+    if c >= SYLLABLES && c < SYLLABLES + SYLLABLE_COUNT {
+        let n = c - SYLLABLES
+        out.push(LEADS + n / (VOWEL_COUNT * TAIL_COUNT))
+        out.push(VOWELS + n / TAIL_COUNT % VOWEL_COUNT)
+        if n % TAIL_COUNT != 0 { out.push(TAILS + n % TAIL_COUNT) }
+        return
+    }
+    let found = row_at(DECOMPOSITIONS, 9, c)
+    if found is .Some(at) && digits_at(DECOMPOSITIONS, at, 4) == c {
+        let start = digits_at(DECOMPOSITIONS, at + 4, 3).to_u64()
+        let canonical = digits_at(DECOMPOSITIONS, at + 7, 1).to_u64()
+        let compatible = digits_at(DECOMPOSITIONS, at + 8, 1).to_u64()
+        let (from, count) = if form == .Compatible && compatible > 0 { (start + canonical, compatible) } else { (start, canonical) }
+        for i in from..from + count { out.push(digits_at(DECOMPOSED, i * 4, 4)) }
+        if count > 0 { return }
+    }
+    out.push(c)
+}
+
+/// Puts each run of combining marks in order of their class; marks of one class keep their order.
+priv fn order_marks(mut scalars: Vec<u32>) {
+    for i in 1..scalars.len() {
+        let class = combining_class(scalars[i])
+        if class == 0 { continue }
+        let at = i
+        while at > 0 && combining_class(scalars[at - 1]) > class {
+            let moved = scalars[at - 1]
+            scalars[at - 1] = scalars[at]
+            scalars[at] = moved
+            at -= 1
+        }
+    }
+}
+
+priv fn composed(scalars: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let starter: Option<u64> = .None
+    let last_class: u32 = 0
+    for c in scalars {
+        let class = combining_class(c)
+        if starter is .Some(at) && (last_class < class || at + 1 == out.len()) && composition(out[at], c) is .Some(joined) {
+            out[at] = joined
+            continue
+        }
+        if class == 0 { starter = .Some(out.len()) }
+        last_class = class
+        out.push(c)
+    }
+    out
+}
+
+priv fn composition(first: u32, second: u32) -> Option<u32> {
+    if first >= LEADS && first < LEADS + 19 && second >= VOWELS && second < VOWELS + VOWEL_COUNT {
+        return .Some(SYLLABLES + ((first - LEADS) * VOWEL_COUNT + second - VOWELS) * TAIL_COUNT)
+    }
+    if first >= SYLLABLES && first < SYLLABLES + SYLLABLE_COUNT && (first - SYLLABLES) % TAIL_COUNT == 0 && second > TAILS && second < TAILS + TAIL_COUNT {
+        return .Some(first + second - TAILS)
+    }
+    let at = row_at(COMPOSITIONS, 12, first) ?? { return .None }
+    loop {
+        if digits_at(COMPOSITIONS, at, 4) != first { return .None }
+        if digits_at(COMPOSITIONS, at + 4, 4) == second { return .Some(digits_at(COMPOSITIONS, at + 8, 4)) }
+        if at == 0 { return .None }
+        at -= 12
+    }
+}

@@ -1,0 +1,283 @@
+namespace claude_agents
+
+/// Why a field could not be read.
+priv enum FieldFault { Missing { name: str }, WrongType { name: str, expected: str } }
+
+priv fn required(v: std.json.Value, name: str) -> std.json.Value fails { FieldFault } {
+    if v.get_view(name) is .Some(found) { found.to_owned() } else { fail .Missing { name: name.clone() } }
+}
+
+priv fn required_str(v: std.json.Value, name: str) -> str fails { FieldFault } {
+    required(v, name)?.as_str() ?? (fail .WrongType { name: name.clone(), expected: "string" })
+}
+
+priv fn required_i64(v: std.json.Value, name: str) -> i64 fails { FieldFault } {
+    json_i64(required(v, name)?) ?? (fail .WrongType { name: name.clone(), expected: "number" })
+}
+
+priv fn required_bool(v: std.json.Value, name: str) -> bool fails { FieldFault } {
+    required(v, name)?.as_bool() ?? (fail .WrongType { name: name.clone(), expected: "boolean" })
+}
+
+priv fn field_error(fault: FieldFault, kind: str, data: std.json.Value) -> Error {
+    let message = match fault {
+        .Missing { name } => "Missing required field in $kind message: '$name'",
+        .WrongType { name, expected } => "Invalid field in $kind message: '$name' (expected $expected)",
+    }
+    .MessageParse { message, data: data.clone() }
+}
+
+/// `data["origin"]` when it is an object with a text `kind`; anything else counts as absent.
+priv fn parse_origin(data: std.json.Value) -> Option<MessageOrigin> {
+    let origin = json_field(data, "origin")?
+    let kind = json_str_field(origin, "kind")?
+    .Some(MessageOrigin { kind, data: origin })
+}
+
+/// Types one message from the CLI. `.None` means a message type this version doesn't know, which
+/// callers skip so a newer CLI keeps working. Unknown content blocks are left out the same way.
+pub fn parse_message(data: std.json.Value) -> Option<Message> fails { Error } {
+    if !data.is_object() {
+        fail .MessageParse { message: "Invalid message data type (expected dict, got ${python_type_name(data)})", data: data.clone() }
+    }
+    let kind = json_str_field(data, "type") ?? ""
+    if kind.is_empty() { fail .MessageParse { message: "Message missing 'type' field", data: data.clone() } }
+    try {
+        match kind {
+            "user" => .Some(.User(parse_user(data)?)),
+            "assistant" => .Some(.Assistant(parse_assistant(data)?)),
+            "system" => .Some(.System(parse_system(data)?)),
+            "result" => .Some(.Result(parse_result(data)?)),
+            "stream_event" => .Some(.StreamEvent(parse_stream_event(data)?)),
+            "rate_limit_event" => .Some(.RateLimit(parse_rate_limit(data)?)),
+            "conversation_reset" => .Some(.ConversationReset(parse_conversation_reset(data)?)),
+            _ => .None,
+        }
+    } catch {
+        FieldFault.Missing { name } => fail field_error(.Missing { name }, kind, data),
+        FieldFault.WrongType { name, expected } => fail field_error(.WrongType { name, expected }, kind, data),
+        _ => ?,
+    }
+}
+
+priv fn parse_user(data: std.json.Value) -> UserMessage fails { FieldFault, Error } {
+    let content = required(required(data, "message")?, "content")?
+    UserMessage {
+        content: match content {
+            .Str { value } => .Text(value.clone()),
+            .List { .. } => .Blocks(parse_blocks(content, data, false)?),
+            _ => fail .WrongType { name: "content", expected: "string or list" },
+        },
+        uuid: json_str_field(data, "uuid"),
+        parent_tool_use_id: json_str_field(data, "parent_tool_use_id"),
+        tool_use_result: json_field(data, "tool_use_result"),
+        origin: parse_origin(data),
+    }
+}
+
+/// The blocks of a message. User messages carry only text, tool uses and tool results.
+priv fn parse_blocks(content: std.json.Value, data: std.json.Value, from_assistant: bool) -> Vec<ContentBlock> fails { FieldFault, Error } {
+    let out: Vec<ContentBlock> = []
+    for block in json_items(content) {
+        if !block.is_object() {
+            fail Error.MessageParse { message: "Invalid content block (expected dict, got ${python_type_name(block)})", data: data.clone() }
+        }
+        let kind = required_str(block, "type")?
+        match kind {
+            "text" => out.push(.Text(TextBlock { text: required_str(block, "text")? })),
+            "tool_use" => out.push(.ToolUse(ToolUseBlock {
+                id: required_str(block, "id")?,
+                name: required_str(block, "name")?,
+                input: required(block, "input")?,
+            })),
+            "tool_result" => out.push(.ToolResult(ToolResultBlock {
+                tool_use_id: required_str(block, "tool_use_id")?,
+                content: json_field(block, "content"),
+                is_error: json_bool_field(block, "is_error"),
+            })),
+            "thinking" if from_assistant => out.push(.Thinking(ThinkingBlock {
+                thinking: required_str(block, "thinking")?,
+                signature: required_str(block, "signature")?,
+            })),
+            "server_tool_use" if from_assistant => out.push(.ServerToolUse(ServerToolUseBlock {
+                id: required_str(block, "id")?,
+                name: required_str(block, "name")?,
+                input: required(block, "input")?,
+            })),
+            "advisor_tool_result" if from_assistant => out.push(.ServerToolResult(ServerToolResultBlock {
+                tool_use_id: required_str(block, "tool_use_id")?,
+                content: required(block, "content")?,
+            })),
+            _ => {},
+        }
+    }
+    out
+}
+
+priv fn parse_assistant(data: std.json.Value) -> AssistantMessage fails { FieldFault, Error } {
+    let message = required(data, "message")?
+    let content = required(message, "content")?
+    if !content.is_array() {
+        fail Error.MessageParse { message: "Invalid assistant content (expected list, got ${python_type_name(content)})", data: data.clone() }
+    }
+    AssistantMessage {
+        content: parse_blocks(content, data, true)?,
+        model: required_str(message, "model")?,
+        parent_tool_use_id: json_str_field(data, "parent_tool_use_id"),
+        error: json_str_field(data, "error"),
+        usage: json_field(message, "usage"),
+        message_id: json_str_field(message, "id"),
+        stop_reason: json_str_field(message, "stop_reason"),
+        session_id: json_str_field(data, "session_id"),
+        uuid: json_str_field(data, "uuid"),
+        user_message_uuid: json_str_field(data, "user_message_uuid"),
+        user_message_uuids: json_strs_field(data, "user_message_uuids"),
+    }
+}
+
+priv fn parse_system(data: std.json.Value) -> SystemMessage fails { FieldFault } {
+    let subtype = required_str(data, "subtype")?
+    let detail: SystemMessage.Detail = match subtype {
+        "hook_started" | "hook_response" => .HookEvent(HookEvent {
+            hook_event_name: first_text(data, ["hook_event", "hook_name", "hook_event_name"]),
+            session_id: json_str_field(data, "session_id"),
+            uuid: json_str_field(data, "uuid"),
+        }),
+        "task_started" => .TaskStarted(TaskStarted {
+            task_id: required_str(data, "task_id")?,
+            description: required_str(data, "description")?,
+            uuid: required_str(data, "uuid")?,
+            session_id: required_str(data, "session_id")?,
+            tool_use_id: json_str_field(data, "tool_use_id"),
+            task_type: json_str_field(data, "task_type"),
+        }),
+        "task_progress" => .TaskProgress(TaskProgress {
+            task_id: required_str(data, "task_id")?,
+            description: required_str(data, "description")?,
+            usage: task_usage(required(data, "usage")?),
+            uuid: required_str(data, "uuid")?,
+            session_id: required_str(data, "session_id")?,
+            tool_use_id: json_str_field(data, "tool_use_id"),
+            last_tool_name: json_str_field(data, "last_tool_name"),
+        }),
+        "task_notification" => .TaskNotification(TaskNotification {
+            task_id: required_str(data, "task_id")?,
+            status: required_str(data, "status")?,
+            output_file: required_str(data, "output_file")?,
+            summary: required_str(data, "summary")?,
+            uuid: required_str(data, "uuid")?,
+            session_id: required_str(data, "session_id")?,
+            tool_use_id: json_str_field(data, "tool_use_id"),
+            usage: json_field(data, "usage").map({ move u => task_usage(u) }),
+        }),
+        "task_updated" => .TaskUpdated(parse_task_updated(data)),
+        "mirror_error" => .MirrorError(MirrorError {
+            key: json_field(data, "key").and_then({ move k => SessionKey.from_json(k) }),
+            error: json_str_field(data, "error") ?? "",
+        }),
+        _ => .Other,
+    }
+    SystemMessage { subtype, data: data.clone(), detail }
+}
+
+/// The first of `keys` that holds non-empty text.
+priv fn first_text(data: std.json.Value, keys: [str]) -> str {
+    for key in keys {
+        if json_str_field(data, key) is .Some(text) && !text.is_empty() { return text.clone() }
+    }
+    ""
+}
+
+priv fn task_usage(v: std.json.Value) -> TaskUsage {
+    TaskUsage {
+        total_tokens: json_i64_field(v, "total_tokens") ?? 0,
+        tool_uses: json_i64_field(v, "tool_uses") ?? 0,
+        duration_ms: json_i64_field(v, "duration_ms") ?? 0,
+    }
+}
+
+/// Never fails: a lifecycle event may leave out its uuid, session or patch.
+priv fn parse_task_updated(data: std.json.Value) -> TaskUpdated {
+    let patch = json_field(data, "patch") ?? json_empty_object()
+    if !patch.is_object() { patch = json_empty_object() }
+    TaskUpdated {
+        task_id: json_str_field(data, "task_id") ?? "",
+        status: json_str_field(patch, "status"),
+        patch,
+        session_id: json_str_field(data, "session_id"),
+        uuid: json_str_field(data, "uuid"),
+    }
+}
+
+priv fn parse_result(data: std.json.Value) -> ResultMessage fails { FieldFault } {
+    ResultMessage {
+        subtype: required_str(data, "subtype")?,
+        duration_ms: required_i64(data, "duration_ms")?,
+        duration_api_ms: required_i64(data, "duration_api_ms")?,
+        is_error: required_bool(data, "is_error")?,
+        num_turns: required_i64(data, "num_turns")?,
+        session_id: required_str(data, "session_id")?,
+        stop_reason: json_str_field(data, "stop_reason"),
+        total_cost_usd: json_f64_field(data, "total_cost_usd"),
+        usage: json_field(data, "usage"),
+        result: json_str_field(data, "result"),
+        structured_output: json_field(data, "structured_output"),
+        model_usage: json_field(data, "modelUsage"),
+        permission_denials: json_field(data, "permission_denials").map({ move d => json_items(d) }),
+        deferred_tool_use: parse_deferred(data)?,
+        errors: json_strs_field(data, "errors"),
+        api_error_status: json_i64_field(data, "api_error_status"),
+        uuid: json_str_field(data, "uuid"),
+        terminal_reason: json_str_field(data, "terminal_reason"),
+        origin: parse_origin(data),
+        user_message_uuid: json_str_field(data, "user_message_uuid"),
+        user_message_uuids: json_strs_field(data, "user_message_uuids"),
+    }
+}
+
+priv fn parse_deferred(data: std.json.Value) -> Option<DeferredToolUse> fails { FieldFault } {
+    let .Some(deferred) = json_field(data, "deferred_tool_use") else { return .None }
+    if deferred.is_object() && deferred.len() == 0 { return .None }
+    .Some(DeferredToolUse {
+        id: required_str(deferred, "id")?,
+        name: required_str(deferred, "name")?,
+        input: required(deferred, "input")?,
+    })
+}
+
+priv fn parse_stream_event(data: std.json.Value) -> StreamEvent fails { FieldFault } {
+    StreamEvent {
+        uuid: required_str(data, "uuid")?,
+        session_id: required_str(data, "session_id")?,
+        event: required(data, "event")?,
+        parent_tool_use_id: json_str_field(data, "parent_tool_use_id"),
+        user_message_uuid: json_str_field(data, "user_message_uuid"),
+        user_message_uuids: json_strs_field(data, "user_message_uuids"),
+    }
+}
+
+priv fn parse_rate_limit(data: std.json.Value) -> RateLimitEvent fails { FieldFault } {
+    let info = required(data, "rate_limit_info")?
+    RateLimitEvent {
+        rate_limit_info: RateLimitInfo {
+            status: required_str(info, "status")?,
+            resets_at: json_i64_field(info, "resetsAt"),
+            rate_limit_type: json_str_field(info, "rateLimitType"),
+            utilization: json_f64_field(info, "utilization"),
+            overage_status: json_str_field(info, "overageStatus"),
+            overage_resets_at: json_i64_field(info, "overageResetsAt"),
+            overage_disabled_reason: json_str_field(info, "overageDisabledReason"),
+            raw: info,
+        },
+        uuid: required_str(data, "uuid")?,
+        session_id: required_str(data, "session_id")?,
+    }
+}
+
+priv fn parse_conversation_reset(data: std.json.Value) -> ConversationReset fails { FieldFault } {
+    ConversationReset {
+        new_conversation_id: required_str(data, "new_conversation_id")?,
+        uuid: required_str(data, "uuid")?,
+        session_id: required_str(data, "session_id")?,
+    }
+}

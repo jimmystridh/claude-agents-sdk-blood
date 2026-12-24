@@ -1,0 +1,69 @@
+namespace claude_agents
+
+test "errors: test_base_error" {
+    assert Error.Failed("Something went wrong").text() == "Something went wrong"
+}
+
+test "errors: test_cli_not_found_error" {
+    let e = Error.cli_not_found("Claude Code not found")
+    assert e.text().contains("Claude Code not found")
+    assert e.is_connection()
+    assert Error.cli_not_found("Claude Code not found at", .Some("/x/claude")).text() == "Claude Code not found at: /x/claude"
+}
+
+test "errors: test_connection_error" {
+    let e = Error.Connection("Failed to connect to CLI")
+    assert e.is_connection() && !e.is_process()
+    assert e.text().contains("Failed to connect to CLI")
+}
+
+test "errors: test_process_error" {
+    let e = Error.Process(ProcessFailure { message: "Process failed", exit_code: .Some(1), stderr: .Some("Command not found") })
+    assert e.exit_code() == .Some(1)
+    assert e is .Process(p) && p.stderr == .Some("Command not found")
+    assert e.text() == "Process failed (exit code: 1)\nError output: Command not found"
+}
+
+test "errors: test_result_error_carries_payload" {
+    let data = std.json.Value.parse(r#"{
+        "type": "result", "subtype": "success", "is_error": true, "errors": [],
+        "result": "API Error: Stream idle timeout - no chunks received",
+        "api_error_status": null, "terminal_reason": "api_error", "session_id": "s-1"
+    }"#)?
+    let r = ResultFailure.from_data("Claude Code returned an error result: x", data, .Some(1))
+    assert r.exit_code == .Some(1)
+    assert r.data == data
+    assert r.subtype == .Some("success")
+    assert r.errors.is_empty()
+    assert r.result == .Some("API Error: Stream idle timeout - no chunks received")
+    assert r.api_error_status is .None
+    assert r.terminal_reason == .Some("api_error")
+    assert r.session_id == .Some("s-1")
+    let e = Error.Result(r)
+    assert e.is_process()
+    assert e.text().contains("exit code: 1")
+}
+
+test "errors: test_result_error_tolerates_missing_or_malformed_fields" {
+    let r = ResultFailure.from_data("boom", std.json.Value.parse(r#"{"errors": 42, "api_error_status": "500"}"#)?)
+    assert r.subtype is .None
+    assert r.errors.is_empty()
+    assert r.result is .None
+    assert r.api_error_status is .None
+    assert r.terminal_reason is .None
+    assert r.session_id is .None
+    assert r.exit_code is .None
+    assert ResultFailure.from_data("boom", .Null).data == json_empty_object()
+}
+
+test "errors: test_result_error_normalizes_errors_like_the_message_text" {
+    assert ResultFailure.from_data("m", std.json.Value.parse(r#"{"errors": "boom"}"#)?).errors == ["boom"]
+    assert ResultFailure.from_data("m", std.json.Value.parse(r#"{"errors": [" ", "x ", 3]}"#)?).errors == ["x"]
+}
+
+test "errors: test_json_decode_error" {
+    let e = Error.JsonDecode { line: "{invalid json}", reason: "expected a key" }
+    assert e.text() == "Failed to decode JSON: {invalid json}..."
+    let long = Error.JsonDecode { line: "é".repeat(150), reason: "" }
+    assert long.text() == "Failed to decode JSON: ${"é".repeat(100)}..."
+}

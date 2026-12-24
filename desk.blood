@@ -1,0 +1,195 @@
+namespace claude_agents
+
+/// Where the client hands requests from the CLI to the tasks that answer them.
+priv struct Desk {
+    asks: std.sync.Channel<Ask>
+    /// One tick for each ask, and closed to end the work.
+    knocks: std.sync.Channel<()>
+    answers: std.sync.Channel<Answer>
+    /// Transcripts for the store, and what came of them. Closed with `knocks`.
+    batches: std.sync.Channel<MirrorBatch>
+    reports: std.sync.Channel<MirrorReport>
+}
+
+priv struct Ask { id: str, kind: AskKind, cancel: std.tasks.CancelSource }
+
+priv enum AskKind {
+    Permission(std.json.Value)
+    Hook { name: str, input: std.json.Value, tool_use_id: Option<str> }
+    /// A `tools/call` whose arguments fit the tool's schema. `id` is the JSON-RPC id.
+    Tool { server: str, tool: str, arguments: std.json.Value, id: std.json.Value }
+    Mcp { server: str, message: std.json.Value }
+}
+
+/// What came of a request: the reply for the CLI, or why there is none.
+priv struct Answer { id: str, reply: Result<std.json.Value, str> }
+
+/// A request a callback works on, and the way to call it off.
+priv struct Active {
+    id: str
+    cancel: std.tasks.CancelSource
+    /// The message of an in-process MCP server that it carries: the server and the JSON-RPC id.
+    rpc: Option<RpcCall>
+    /// Nobody waits for the answer any more.
+    settled: bool
+}
+
+@derive(Eq)
+priv struct RpcCall { server: str, id: std.json.Value }
+
+priv fn open_desk() -> std.sync.Shared<Desk> {
+    std.sync.Shared.new(Desk {
+        asks: std.sync.Channel.unbounded<Ask>(),
+        knocks: std.sync.Channel.unbounded<()>(),
+        answers: std.sync.Channel.unbounded<Answer>(),
+        batches: std.sync.Channel.unbounded<MirrorBatch>(),
+        reports: std.sync.Channel.unbounded<MirrorReport>(),
+    })
+}
+
+priv fn release_desk(move desk: std.sync.Shared<Desk>) { std.sync.Shared.release_with(move desk, { move d => close_desk(move d) }) }
+
+priv fn close_desk(move d: Desk) {
+    let Desk { asks, knocks, answers, batches, reports } = move d
+    asks.close_drain({ move a => close_ask(move a) })
+    std.sync.Channel.release(move knocks)
+    std.sync.Channel.release(move answers)
+    std.sync.Channel.release(move batches)
+    std.sync.Channel.release(move reports)
+}
+
+priv fn close_ask(move a: Ask) {
+    let Ask { cancel, .. } = move a
+    std.tasks.CancelSource.close(move cancel)
+}
+
+priv fn close_active(move a: Active) {
+    let Active { cancel, .. } = move a
+    std.tasks.CancelSource.close(move cancel)
+}
+
+/// Hands `kind` to a task and returns the handle that cancels it.
+priv fn ask_desk(desk: std.sync.Shared<Desk>, id: str, kind: AskKind, rpc: Option<RpcCall>) -> Active {
+    let cancel = std.tasks.CancelSource.new()
+    post_ask(desk, id, kind, move cancel.share())
+    Active { id: id.clone(), cancel, rpc: rpc.clone(), settled: false }
+}
+
+priv fn post_ask(desk: std.sync.Shared<Desk>, id: str, kind: AskKind, move cancel: std.tasks.CancelSource) {
+    desk.with { d => {
+        match move d.asks.try_send(Ask { id: id.clone(), kind: kind.clone(), cancel: cancel.share() }) {
+            .Ok(_) => {},
+            .Err(.Full { item }) => close_ask(move item),
+            .Err(.Closed { item }) => close_ask(move item),
+        }
+        let _ = d.knocks.try_send(())
+    } }
+    std.tasks.CancelSource.close(move cancel)
+}
+
+/// The next finished answer, waiting at most `wait_ns`.
+priv fn take_answer(desk: std.sync.Shared<Desk>, wait_ns: u64) -> Option<Answer> {
+    desk.with { d => if wait_ns == 0 { d.answers.try_recv().ok() } else { d.answers.recv_timeout(wait_ns).ok() } }
+}
+
+priv fn post_batch(desk: std.sync.Shared<Desk>, batch: MirrorBatch) { desk.with { d => { let _ = d.batches.try_send(batch.clone()) } } }
+
+/// What came of the oldest batch, waiting at most `wait_ns`.
+priv fn take_report(desk: std.sync.Shared<Desk>, wait_ns: u64) -> Option<MirrorReport> {
+    desk.with { d => if wait_ns == 0 { d.reports.try_recv().ok() } else { d.reports.recv_timeout(wait_ns).ok() } }
+}
+
+/// Does the work on the desk until it closes: each request has a task of its own, and one task
+/// writes to the store, so that transcripts keep their order.
+priv fn run_desk(desk: std.sync.Shared<Desk>) needs { Callbacks, SessionStore, std.Log, std.sys.Clock, std.sys.Random, std.tasks.Tasks } { desk.with { d => dispatch_work(d) } }
+
+priv fn dispatch_work(desk: Desk) needs { Callbacks, SessionStore, std.Log, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    scope {
+        let copying: std.tasks.Task<(), std.tasks.NoError> = fork { write_batches(desk) }
+        defer join_worker(move copying)
+        dispatch_asks(desk)
+    }
+}
+
+priv fn write_batches(desk: Desk) needs { SessionStore, std.Log, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    while (try desk.batches.recv()).ok() is .Some(batch) { let _ = desk.reports.try_send(write_batch(batch)) }
+}
+
+priv fn dispatch_asks(desk: Desk) needs { Callbacks, std.Log, std.tasks.Tasks } {
+    scope {
+        let running: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        while (try desk.knocks.recv()).ok() is .Some(_) {
+            let t: std.tasks.Task<(), std.tasks.NoError> = fork { answer_one(desk) }
+            running.push_linear(move t)
+        }
+        for t in move running { let _ = std.tasks.Task.join(move t) }
+    }
+}
+
+priv fn answer_one(desk: Desk) needs { Callbacks, std.Log, std.tasks.Tasks } {
+    if desk.asks.try_recv() is .Ok(ask) {
+        let _ = desk.answers.try_send(Answer { id: ask.id.clone(), reply: answer_ask(ask) })
+        close_ask(move ask)
+    }
+}
+
+/// Runs the callback in a scope that is cancelled when the client withdraws the request.
+priv fn answer_ask(ask: Ask) -> Result<std.json.Value, str> needs { Callbacks, std.Log, std.tasks.Tasks } {
+    scope {
+        let callback_scope = std.tasks.scope_token()
+        let watcher: std.tasks.Task<(), std.tasks.NoError> = fork { pass_on_cancel(ask.cancel, callback_scope) }
+        let reply = run_callback(ask.kind)
+        ask.cancel.cancel()
+        let _ = std.tasks.Task.join(move watcher)
+        reply
+    }
+}
+
+priv fn pass_on_cancel(from_client: std.tasks.CancelSource, to_callback: std.tasks.CancelToken) needs { std.tasks.Tasks } {
+    from_client.token().wait()
+    to_callback.cancel()
+}
+
+priv fn run_callback(kind: AskKind) -> Result<std.json.Value, str> needs { Callbacks, std.Log } {
+    let answered = try reply_to(kind)
+    match answered {
+        .Ok(reply) => .Ok(reply.clone()),
+        .Err(e) => .Err(e.message.clone()),
+    }
+}
+
+priv fn reply_to(kind: AskKind) -> std.json.Value needs { Callbacks, std.Log } fails { CallbackError } {
+    match kind {
+        .Permission(request) => answer_permission_request(request)?,
+        .Hook { name, input, tool_use_id } => Callbacks.hook(name, HookInput.from_json(input), tool_use_id)?.to_json(),
+        .Tool { server, tool, arguments, id } => {
+            let output = try Callbacks.call_tool(server, tool, arguments)
+            mcp_reply(.Some(rpc_result(id, tool_result(output))))
+        },
+        .Mcp { server, message } => {
+            let answered = try Callbacks.mcp_message(server, message)
+            mcp_reply(custom_server_reply(message, answered))
+        },
+    }
+}
+
+/// A server that failed answers with a JSON-RPC error, so the CLI fails that one request. A
+/// notification has no answer.
+priv fn custom_server_reply(message: std.json.Value, answered: Result<Option<std.json.Value>, CallbackError>) -> Option<std.json.Value> {
+    match answered {
+        .Ok(reply) => reply.clone(),
+        .Err(e) => .Some(rpc_error(json_field(message, "id") ?? .Null, RPC_INTERNAL_ERROR, e.message)),
+    }
+}
+
+/// The reply that carries a JSON-RPC message. The request around a notification still wants one.
+priv fn mcp_reply(message: Option<std.json.Value>) -> std.json.Value {
+    let out = std.json.object()
+    out.push("mcp_response", message.clone() ?? {
+        let ack = std.json.object()
+        ack.push("jsonrpc", json_str("2.0"))
+        ack.push("result", json_empty_object())
+        ack.finish()
+    })
+    out.finish()
+}

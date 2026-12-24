@@ -1,0 +1,75 @@
+namespace claude_agents
+
+test "integration: test_simple_query_response" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Callbacks.Silent, KeptNotes } {
+        let played = play([says("2 + 2 equals 4"), .Say(RESULT.clone())], Options {}, "What is 2 + 2?")
+        assert played.messages.len() == 2
+        assert played.messages[0] is .Assistant(_)
+        if played.messages[0] is .Assistant(m) {
+            assert m.content.len() == 1
+            assert text_blocks(m) == ["2 + 2 equals 4"]
+        }
+        assert played.messages[1] is .Result(_)
+        if played.messages[1] is .Result(r) {
+            assert r.total_cost_usd == .Some(0.001)
+            assert r.session_id == "test"
+        }
+    }
+}
+
+test "integration: test_query_with_tool_use" {
+    let reading = r#"{"type":"assistant","message":{"role":"assistant","content":[
+        {"type":"text","text":"Let me read that file for you."},
+        {"type":"tool_use","id":"tool-123","name":"Read","input":{"file_path":"/test.txt"}}
+    ],"model":"claude-opus-4-1-20250805"}}"#
+    provide { std.sys.Host, std.tasks.PoolTasks, Callbacks.Silent, KeptNotes } {
+        let played = play([.Say(reading), .Say(RESULT.clone())], Options { allowed_tools: ["Read"] }, "Read /test.txt")
+        assert played.messages.len() == 2
+        assert played.messages[0] is .Assistant(_)
+        if played.messages[0] is .Assistant(m) {
+            assert m.content.len() == 2
+            assert text_blocks(m) == ["Let me read that file for you."]
+            assert m.content[1] is .ToolUse(_)
+            if m.content[1] is .ToolUse(call) {
+                assert call.name == "Read"
+                assert dig(call.input, "file_path") == json_str("/test.txt")
+            }
+        }
+    }
+}
+
+test "integration: test_cli_not_found" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.Log.Null, Callbacks.Silent, std.sys.Fs.Empty, std.sys.Env.Fixed(only_env([("PATH", "")])) } {
+            provide { NoStore, Transport.Subprocess } {
+                let messages: Vec<Message> = []
+                let ran = try read_all("test", Options {}, mut messages)
+                assert ran is .Err(.CliNotFound { .. })
+                assert text_of_failure(ran).contains("Claude Code not found")
+            }
+        }
+    }
+}
+
+test "integration: test_continuation_option" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Callbacks.Silent, KeptNotes } {
+        let played = play([says("Continuing from previous conversation")], Options { continue_conversation: true }, "Continue")
+        assert kinds(played.messages) == ["assistant"]
+        assert played.options.continue_conversation
+    }
+}
+
+test "integration: test_max_budget_usd_option" {
+    let over_budget = r#"{"type":"result","subtype":"error_max_budget_usd","duration_ms":500,"duration_api_ms":400,"is_error":false,"num_turns":1,"session_id":"test-session-budget","total_cost_usd":0.0002,"usage":{"input_tokens":100,"output_tokens":50}}"#
+    provide { std.sys.Host, std.tasks.PoolTasks, Callbacks.Silent, KeptNotes } {
+        let played = play([says("Starting to read..."), .Say(over_budget)], Options { max_budget_usd: .Some(0.0001) }, "Read the readme")
+        assert played.messages.len() == 2
+        assert played.messages[1] is .Result(_)
+        if played.messages[1] is .Result(r) {
+            assert r.subtype == "error_max_budget_usd"
+            assert !r.is_error
+            assert r.total_cost_usd == .Some(0.0002)
+        }
+        assert played.options.max_budget_usd == .Some(0.0001)
+    }
+}

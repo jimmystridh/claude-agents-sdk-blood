@@ -1,0 +1,188 @@
+namespace claude_agents
+
+priv const RPC_METHOD_NOT_FOUND: i64 = -32601
+priv const RPC_INTERNAL_ERROR: i64 = -32603
+
+/// The MCP versions this server speaks, the newest first.
+priv const PROTOCOL_VERSIONS: str = "2025-11-25 2025-06-18 2025-03-26 2024-11-05"
+
+/// What a JSON-RPC message for an in-process server asks for.
+priv enum RpcStep {
+    Reply(std.json.Value)
+    /// A notification: nothing to say back.
+    Quiet
+    /// Run a tool, whose arguments fit its schema.
+    Call { tool: str, arguments: std.json.Value, id: std.json.Value }
+    /// The caller's own server answers.
+    Forward
+    /// Stop answering the request with this id.
+    Cancel { id: std.json.Value }
+}
+
+priv fn rpc_result(id: std.json.Value, result: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    out.push("jsonrpc", json_str("2.0"))
+    out.push("id", id)
+    out.push("result", result)
+    out.finish()
+}
+
+priv fn rpc_error(id: std.json.Value, code: i64, message: str) -> std.json.Value {
+    let error = std.json.object()
+    error.push("code", std.json.Value.from_i64(code))
+    error.push("message", json_str(message))
+    let out = std.json.object()
+    out.push("jsonrpc", json_str("2.0"))
+    out.push("id", id)
+    out.push("error", error.finish())
+    out.finish()
+}
+
+/// The JSON-RPC id of a request. MCP allows text and whole numbers; with anything else a message
+/// counts as a notification.
+priv fn rpc_id(message: std.json.Value) -> Option<std.json.Value> {
+    let id = json_field(message, "id")?
+    if id.is_str() || python_type_name(id) == "int" { .Some(id) } else { .None }
+}
+
+/// Answers a message for a server made of tools, except for running one.
+priv fn answer_rpc(s: SdkMcpServer, message: std.json.Value) -> RpcStep{
+    let answers = json_field(message, "result").is_some() || json_field(message, "error").is_some()
+    let .Some(method) = json_str_field(message, "method") else {
+        if answers { return .Quiet }
+        return .Reply(rpc_error(json_field(message, "id") ?? .Null, RPC_INTERNAL_ERROR, "The message is not a JSON-RPC request, notification or response"))
+    }
+    let params = json_field(message, "params") ?? json_empty_object()
+    let .Some(id) = rpc_id(message) else {
+        if method == "notifications/cancelled" && json_field(params, "requestId") is .Some(request) { return .Cancel { id: request } }
+        return .Quiet
+    }
+    match method {
+        "initialize" => .Reply(rpc_result(id, s.describe(params))),
+        "ping" => .Reply(rpc_result(id, json_empty_object())),
+        "tools/list" => {
+            let listed: Vec<std.json.Value> = [t.to_json() for t in s.tools]
+            let out = std.json.object()
+            out.push("tools", json_list(listed))
+            .Reply(rpc_result(id, out.finish()))
+        },
+        "tools/call" => s.start_call(id, params),
+        _ => .Reply(rpc_error(id, RPC_METHOD_NOT_FOUND, "Method not found")),
+    }
+}
+
+/// A server the caller runs gets every message except cancellations, which cancel its task.
+priv fn custom_step(message: std.json.Value) -> RpcStep {
+    let params = json_field(message, "params") ?? .Null
+    if json_str_field(message, "method") == .Some("notifications/cancelled") && json_field(params, "requestId") is .Some(id) { return .Cancel { id } }
+    .Forward
+}
+
+priv fn SdkMcpServer.describe(s: SdkMcpServer, params: std.json.Value) -> std.json.Value {
+    let known = PROTOCOL_VERSIONS.split(" ")
+    let asked = json_str_field(params, "protocolVersion") ?? ""
+    let tools = std.json.object()
+    tools.push("listChanged", json_bool(false))
+    let capabilities = std.json.object()
+    capabilities.push("tools", tools.finish())
+    let info = std.json.object()
+    info.push("name", json_str(s.name))
+    info.push("version", json_str(s.version))
+    let out = std.json.object()
+    out.push("protocolVersion", json_str(if known.contains(asked) { asked } else { known[0].clone() }))
+    out.push("capabilities", capabilities.finish())
+    out.push("serverInfo", info.finish())
+    out.finish()
+}
+
+/// Refuses a call of an unknown tool or with arguments that don't fit, as a tool error, which
+/// Claude reads and can put right.
+priv fn SdkMcpServer.start_call(s: SdkMcpServer, id: std.json.Value, params: std.json.Value) -> RpcStep {
+    let name = json_str_field(params, "name") ?? ""
+    let arguments = json_field(params, "arguments") ?? json_empty_object()
+    for tool in s.tools {
+        if tool.name != name { continue }
+        let checked = try check_against_schema(arguments, tool.input_schema)
+        return match checked {
+            .Ok(_) => .Call { tool: name, arguments, id: id.clone() },
+            .Err(.Mismatch { message }) => .Reply(rpc_result(id, tool_error("Input validation error: $message"))),
+            .Err(.BadSchema { message }) => .Reply(rpc_result(id, tool_error(message))),
+        }
+    }
+    .Reply(rpc_result(id, tool_error("Tool '$name' not found")))
+}
+
+/// The tool as `tools/list` shows it. The result size is Claude Code's own hint, so it goes in
+/// `_meta`.
+priv fn SdkMcpTool.to_json(t: SdkMcpTool) -> std.json.Value {
+    let out = std.json.object()
+    out.push("name", json_str(t.name))
+    out.push("description", json_str(t.description))
+    out.push("inputSchema", t.input_schema)
+    if t.annotations is .Some(hints) {
+        let shown = std.json.object()
+        push_str_if(mut shown, "title", hints.title)
+        push_bool_if(mut shown, "readOnlyHint", hints.read_only_hint)
+        push_bool_if(mut shown, "destructiveHint", hints.destructive_hint)
+        push_bool_if(mut shown, "idempotentHint", hints.idempotent_hint)
+        push_bool_if(mut shown, "openWorldHint", hints.open_world_hint)
+        out.push("annotations", shown.finish())
+        if hints.max_result_size_chars is .Some(limit) {
+            let meta = std.json.object()
+            meta.push("anthropic/maxResultSizeChars", std.json.Value.from_i64(limit))
+            out.push("_meta", meta.finish())
+        }
+    }
+    out.finish()
+}
+
+priv fn tool_error(text: str) -> std.json.Value { result_of([text_content(text)], true) }
+
+priv fn result_of(content: Vec<std.json.Value>, is_error: bool) -> std.json.Value {
+    let out = std.json.object()
+    out.push("content", json_list(content))
+    out.push("isError", json_bool(is_error))
+    out.finish()
+}
+
+priv fn text_content(text: str) -> std.json.Value {
+    let out = std.json.object()
+    out.push("type", json_str("text"))
+    out.push("text", json_str(text))
+    out.finish()
+}
+
+/// A tool's output, or why it failed, as MCP has it.
+priv fn tool_result(output: Result<ToolOutput, CallbackError>) -> std.json.Value needs { std.Log } {
+    match output {
+        .Err(e) => tool_error(e.message),
+        .Ok(done) => {
+            let content: Vec<std.json.Value> = []
+            for item in done.content { if content_to_json(item) is .Some(v) { content.push(v) } }
+            result_of(content, done.is_error)
+        },
+    }
+}
+
+priv fn content_to_json(item: ToolContent) -> Option<std.json.Value> needs { std.Log } {
+    match item {
+        .Text(text) => .Some(text_content(text)),
+        .Image { data, mime_type } => {
+            let out = std.json.object()
+            out.push("type", json_str("image"))
+            out.push("data", json_str(data))
+            out.push("mimeType", json_str(mime_type))
+            .Some(out.finish())
+        },
+        .ResourceLink { name, uri, description } => {
+            let parts: Vec<str> = []
+            for part in [name.clone() ?? "", uri.clone() ?? "", description.clone() ?? ""] { if !part.is_empty() { parts.push(part.clone()) } }
+            .Some(text_content(if parts.is_empty() { "Resource link" } else { std.text.join(parts, "\n") }))
+        },
+        .Resource { text, .. } => {
+            if text is .Some(shown) { return .Some(text_content(shown)) }
+            std.Log.warn("Binary embedded resource cannot be converted to text, skipping")
+            .None
+        },
+    }
+}

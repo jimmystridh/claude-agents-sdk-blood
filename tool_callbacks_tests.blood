@@ -1,0 +1,361 @@
+namespace claude_agents
+
+/// How a test's permission callback answers.
+@derive(Eq)
+priv enum Decision {
+    Says(PermissionResult)
+    /// Allows the call with the updates the CLI suggested.
+    TakesSuggestions
+    /// The same, for the updates that go in the local settings.
+    TakesLocalSuggestions
+    /// Allows the call with `safe_mode` added to its input.
+    AddsSafeMode
+    Fails(str)
+}
+
+@derive(Eq)
+priv struct PermissionAsk { tool: str, input: std.json.Value, context: ToolPermissionContext }
+
+@derive(Eq)
+priv struct HookAsk { name: str, input: HookInput, tool_use_id: Option<str> }
+
+/// What the CLI asked of `PlannedCallbacks`.
+priv shareable service Asked {
+    fn permissions() -> Vec<PermissionAsk>;
+    fn hooks() -> Vec<HookAsk>;
+}
+
+priv layer PlannedCallbacks(move decision: Decision, move output: Result<HookOutput, str>): Callbacks, Asked {
+    let permission_asks: std.sync.Shared<std.sync.Mutex<Vec<PermissionAsk>>> = std.sync.Shared.new_mutex<Vec<PermissionAsk>>([])
+    let hook_asks: std.sync.Shared<std.sync.Mutex<Vec<HookAsk>>> = std.sync.Shared.new_mutex<Vec<HookAsk>>([])
+    fn can_use_tool(tool: str, input: std.json.Value, context: ToolPermissionContext) -> PermissionResult fails { CallbackError } {
+        std.sync.Shared.with_mutex(permission_asks, { mut asks => asks.push(PermissionAsk { tool: tool.clone(), input: input.clone(), context: context.clone() }) })
+        match decision {
+            .Says(answer) => answer.clone(),
+            .TakesSuggestions => .Allow { updated_permissions: .Some(context.suggestions.clone()) },
+            .TakesLocalSuggestions => {
+                let local: Vec<PermissionUpdate> = [s.clone() for s in context.suggestions if s.destination == .Some("localSettings")]
+                .Allow { updated_permissions: .Some(local) }
+            },
+            .AddsSafeMode => .Allow { updated_input: .Some(json_with(input, "safe_mode", json_bool(true))) },
+            .Fails(message) => fail CallbackError { message: message.clone() },
+        }
+    }
+    fn hook(name: str, input: HookInput, tool_use_id: Option<str>) -> HookOutput fails { CallbackError } {
+        std.sync.Shared.with_mutex(hook_asks, { mut asks => asks.push(HookAsk { name: name.clone(), input: input.clone(), tool_use_id: tool_use_id.clone() }) })
+        match output {
+            .Ok(answer) => answer.clone(),
+            .Err(message) => fail CallbackError { message: message.clone() },
+        }
+    }
+    fn permissions() -> Vec<PermissionAsk> { std.sync.Shared.with_mutex(permission_asks, { mut asks => asks.clone() }) }
+    fn hooks() -> Vec<HookAsk> { std.sync.Shared.with_mutex(hook_asks, { mut asks => asks.clone() }) }
+}
+
+/// A request from the CLI, what the callback was told, and the reply the CLI got.
+priv struct Exchange {
+    /// The `response` of the reply.
+    reply: std.json.Value
+    permission: Option<PermissionAsk>
+    hook: Option<HookAsk>
+    warnings: Vec<str>
+}
+
+priv fn exchange(request: str, decision: Decision, output: Result<HookOutput, str>) -> Exchange needs { std.sys.Host, std.tasks.Tasks } fails { Error } {
+    let line = r#"{"type":"control_request","request_id":"test-1","request":REQUEST}"#.replace("REQUEST", request)
+    let steps: Vec<Step> = [.Say(line), .Await("control_response"), .Say(RESULT.clone())]
+    let options = with_hook()
+    options.can_use_tool = true
+    let plan = decision.clone()
+    let answer = output.clone()
+    provide { KeptNotes, TestLog, PlannedCallbacks(move plan, move answer) } {
+        provide { SessionStore.Memory, ScriptedCli(move steps, answer_text("{}")) } {
+            let messages: Vec<Message> = []
+            read_all("Hello", options, mut messages)?
+            let replies = of_type(ScriptControl.sent(), "control_response")
+            if replies.len() != 1 { fail .Failed { message: "The CLI got ${replies.len()} replies" } }
+            Exchange { reply: dig(replies[0], "response"), permission: Asked.permissions().get_cloned(0), hook: Asked.hooks().get_cloned(0), warnings: warnings() }
+        }
+    }
+}
+
+/// The CLI asks to use a tool, with these members besides the usual ones.
+priv fn ask_permission(tool: str, input: str, more: str, decision: Decision) -> Exchange needs { std.sys.Host, std.tasks.Tasks } fails { Error } {
+    let request = r#"{"subtype":"can_use_tool","tool_name":"TOOL","input":INPUTMORE}"#.replace("TOOL", tool).replace("INPUT", input).replace("MORE", if more.is_empty() { "" } else { ",$more" })
+    exchange(request, decision, .Ok(HookOutput {}))?
+}
+
+/// The CLI runs a hook on this input.
+priv fn run_hook(input: str, tool_use_id: str, output: Result<HookOutput, str>) -> Exchange needs { std.sys.Host, std.tasks.Tasks } fails { Error } {
+    let id = if tool_use_id.is_empty() { "null" } else { json_str(tool_use_id).encode() }
+    exchange(r#"{"subtype":"hook_callback","callback_id":"hook_0","input":INPUT,"tool_use_id":ID}"#.replace("INPUT", input).replace("ID", id), .Says(PermissionResult.allow()), output)?
+}
+
+priv fn hook_answer(input: str, tool_use_id: str, output: HookOutput) -> std.json.Value needs { std.sys.Host, std.tasks.Tasks } fails { Error } {
+    dig(run_hook(input, tool_use_id, .Ok(output.clone()))?.reply, "response")
+}
+
+test "tool_callbacks: test_permission_callback_allow" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let done = ask_permission("TestTool", r#"{"param":"value"}"#, r#""permission_suggestions":[]"#, .Says(PermissionResult.allow()))?
+        assert done.permission is .Some(_)
+        if done.permission is .Some(asked) {
+            assert asked.tool == "TestTool"
+            assert same_json(asked.input, r#"{"param":"value"}"#)?
+        }
+        assert dig(done.reply, "response.behavior") == json_str("allow")
+    }
+}
+
+priv const LOCAL_SUGGESTION: str = r#"{"type":"addRules","destination":"localSettings","behavior":"allow","rules":[{"toolName":"Bash","ruleContent":"git status"}]}"#
+
+test "tool_callbacks: test_permission_callback_suggestions_roundtrip" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let done = ask_permission("Bash", r#"{"command":"git status"}"#, "\"permission_suggestions\":[$LOCAL_SUGGESTION]", .TakesLocalSuggestions)?
+        let .Some(asked) = done.permission else { fail Error.Failed { message: "not asked" } }
+        assert asked.context.suggestions.len() == 1
+        assert asked.context.suggestions[0].destination == .Some("localSettings")
+        assert same_json(dig(done.reply, "response.updatedPermissions"), "[$LOCAL_SUGGESTION]")?
+    }
+}
+
+test "tool_callbacks: test_permission_callback_echoes_whole_tool_suggestion" {
+    let suggestions = r#"[
+        {"type":"addRules","destination":"localSettings","behavior":"allow","rules":[{"toolName":"WebSearch"}]},
+        {"type":"addRules","destination":"session","behavior":"allow","rules":[{"toolName":"Bash","ruleContent":"git status"}]},
+        {"type":"setMode","mode":"acceptEdits","destination":"session"}
+    ]"#
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let done = ask_permission("WebSearch", r#"{"query":"weather"}"#, "\"permission_suggestions\":$suggestions", .TakesSuggestions)?
+        assert dig(done.reply, "subtype") == json_str("success")
+        assert same_json(dig(done.reply, "response.updatedPermissions"), suggestions)?
+    }
+}
+
+test "tool_callbacks: test_permission_callback_sends_no_updates_if_one_is_malformed" {
+    let updates: Vec<PermissionUpdate> = [
+        PermissionUpdate { kind: "addRules", rules: .Some([PermissionRule { tool_name: "Read" }]), behavior: .Some("allow"), destination: .Some("session") },
+        PermissionUpdate { kind: "addRules", rules: .Some([PermissionRule { tool_name: "Bash", rule_content: .Some("ls") }]) },
+        PermissionUpdate { kind: "setMode", mode: .Some("acceptEdits") },
+    ]
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let done = ask_permission("Read", r#"{"file_path":"/tmp/x"}"#, r#""permission_suggestions":[]"#, .Says(.Allow { updated_permissions: .Some(updates) }))?
+        assert dig(done.reply, "subtype") == json_str("success")
+        assert dig(done.reply, "response.behavior") == json_str("allow")
+        assert json_member(dig(done.reply, "response"), "updatedPermissions").is_none()
+        let logged = std.text.join(done.warnings, "\n")
+        assert logged.contains("updated_permissions[1] cannot be sent")
+        assert logged.contains("has no behavior")
+    }
+}
+
+test "tool_callbacks: test_permission_callback_deny" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let done = ask_permission("DangerousTool", r#"{"command":"rm -rf /"}"#, "", .Says(PermissionResult.deny("Security policy violation")))?
+        assert dig(done.reply, "response.behavior") == json_str("deny")
+        assert dig(done.reply, "response.message") == json_str("Security policy violation")
+    }
+}
+
+test "tool_callbacks: test_permission_callback_deny_never_sends_empty_message" {
+    let blank = "Permission to use DangerousTool has been denied."
+    let cases: Vec<(str, bool, str)> = [("", false, blank.clone()), (" \n", false, blank.clone()), ("Not on this branch", false, "Not on this branch"), ("", true, blank.clone()), ("Stop here", true, "Stop here")]
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for (message, interrupt, shown) in cases {
+            let done = ask_permission("DangerousTool", r#"{"command":"rm -rf /"}"#, "", .Says(.Deny { message: message.clone(), interrupt }))?
+            assert dig(done.reply, "subtype") == json_str("success")
+            let expected = "{\"behavior\":\"deny\",\"message\":${json_str(shown).encode()}${if interrupt { ",\"interrupt\":true" } else { "" }}}"
+            assert same_json(dig(done.reply, "response"), expected)?
+        }
+    }
+}
+
+test "tool_callbacks: test_permission_callback_input_modification" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let done = ask_permission("WriteTool", r#"{"file_path":"/etc/passwd"}"#, "", .AddsSafeMode)?
+        assert dig(done.reply, "response.behavior") == json_str("allow")
+        assert same_json(dig(done.reply, "response.updatedInput"), r#"{"file_path":"/etc/passwd","safe_mode":true}"#)?
+    }
+}
+
+/// What the permission callback is told when the CLI sends these members.
+priv fn context_from(more: str) -> ToolPermissionContext needs { std.sys.Host, std.tasks.Tasks } fails { Error } {
+    let done = ask_permission("Bash", "{}", more, .Says(PermissionResult.allow()))?
+    if done.permission is .Some(asked) { asked.context.clone() } else { fail .Failed { message: "not asked" } }
+}
+
+test "tool_callbacks: test_permission_callback_receives_tool_use_id" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let context = context_from(r#""permission_suggestions":[],"tool_use_id":"toolu_01ABC123","agent_id":"agent-456""#)?
+        assert context.tool_use_id == .Some("toolu_01ABC123")
+        assert context.agent_id == .Some("agent-456")
+    }
+}
+
+test "tool_callbacks: test_permission_callback_missing_agent_id" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let context = context_from(r#""tool_use_id":"toolu_01XYZ789""#)?
+        assert context.tool_use_id == .Some("toolu_01XYZ789")
+        assert context.agent_id.is_none()
+    }
+}
+
+test "tool_callbacks: test_permission_callback_receives_decision_reason" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let context = context_from(r#""tool_use_id":"toolu_01DEF456","blocked_path":"/tmp/x","decision_reason":"PreToolUse hook flagged this as destructive","title":"Claude wants to run a Bash command","display_name":"Bash","description":"rm -rf /tmp/x""#)?
+        assert context.blocked_path == .Some("/tmp/x")
+        assert context.decision_reason == .Some("PreToolUse hook flagged this as destructive")
+        assert context.title == .Some("Claude wants to run a Bash command")
+        assert context.display_name == .Some("Bash")
+        assert context.description == .Some("rm -rf /tmp/x")
+    }
+}
+
+test "tool_callbacks: test_permission_callback_receives_auto_mode_unchecked" {
+    let cases: Vec<(str, bool)> = [(r#""auto_mode_unchecked":true"#, true), ("", false), (r#""auto_mode_unchecked":null"#, false), (r#""auto_mode_unchecked":"true""#, false)]
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for (sent, expected) in cases { assert context_from(sent)?.auto_mode_unchecked == expected }
+    }
+}
+
+test "tool_callbacks: test_callback_exception_handling" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let done = ask_permission("TestTool", "{}", "", .Fails("Callback error"))?
+        assert dig(done.reply, "subtype") == json_str("error")
+        assert dig(done.reply, "error") == json_str("Callback error")
+    }
+}
+
+test "tool_callbacks: test_hook_execution" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let done = run_hook(r#"{"test":"data"}"#, "tool-123", .Ok(HookOutput { system_message: .Some("processed") }))?
+        let .Some(asked) = done.hook else { fail Error.Failed { message: "not asked" } }
+        assert asked.name == "check"
+        assert same_json(asked.input.data, r#"{"test":"data"}"#)?
+        assert asked.tool_use_id == .Some("tool-123")
+        assert same_json(dig(done.reply, "response"), r#"{"systemMessage":"processed"}"#)?
+    }
+}
+
+test "tool_callbacks: test_hook_output_fields" {
+    let output = HookOutput {
+        proceed: .Some(true),
+        suppress_output: .Some(false),
+        stop_reason: .Some("Test stop reason"),
+        decision: .Some("block"),
+        system_message: .Some("Test system message"),
+        reason: .Some("Test reason for blocking"),
+        hook_specific_output: .Some(.PreToolUse {
+            permission_decision: .Some("deny"),
+            permission_decision_reason: .Some("Security policy violation"),
+            updated_input: .Some(value(r#"{"modified":"input"}"#)?),
+        }),
+    }
+    let expected = r#"{
+        "continue": true, "suppressOutput": false, "stopReason": "Test stop reason", "decision": "block",
+        "systemMessage": "Test system message", "reason": "Test reason for blocking",
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse", "permissionDecision": "deny",
+            "permissionDecisionReason": "Security policy violation", "updatedInput": {"modified": "input"}
+        }
+    }"#
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert same_json(hook_answer(r#"{"test":"data"}"#, "tool-456", output)?, expected)? }
+}
+
+test "tool_callbacks: test_async_hook_output" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert same_json(hook_answer(r#"{"test":"async_data"}"#, "", HookOutput { in_background: .Some(true), async_timeout: .Some(5_000) })?, r#"{"async":true,"asyncTimeout":5000}"#)?
+    }
+}
+
+test "tool_callbacks: test_field_name_conversion" {
+    let output = HookOutput {
+        in_background: .Some(true),
+        async_timeout: .Some(10_000),
+        proceed: .Some(false),
+        stop_reason: .Some("Testing field conversion"),
+        system_message: .Some("Fields should be converted"),
+    }
+    let expected = r#"{"async":true,"asyncTimeout":10000,"continue":false,"stopReason":"Testing field conversion","systemMessage":"Fields should be converted"}"#
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert same_json(hook_answer(r#"{"test":"data"}"#, "", output)?, expected)? }
+}
+
+test "tool_callbacks: test_failed_hook_sends_error_response" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let done = run_hook(r#"{"test":"data"}"#, "", .Err("policy service down"))?
+        assert dig(done.reply, "subtype") == json_str("error")
+        assert dig(done.reply, "request_id") == json_str("test-1")
+        assert dig(done.reply, "error") == json_str("policy service down")
+    }
+}
+
+test "tool_callbacks: test_options_with_callbacks" {
+    let hooks: Map<str, Vec<HookMatcher>> = Map.new()
+    hooks.insert("tool_use_start", [HookMatcher { matcher: .Some("Bash"), hooks: ["my_hook"] }])
+    let options = Options { can_use_tool: true, hooks }
+    assert options.can_use_tool
+    let matchers = options.hooks.lookup("tool_use_start") ?? []
+    assert matchers.len() == 1
+    assert matchers[0].hooks == ["my_hook"]
+}
+
+/// A hook's input with the members every event has.
+priv fn event_input(event: str, more: str) -> str {
+    r#"{"session_id":"sess-1","transcript_path":"/tmp/t","cwd":"/home","hook_event_name":"EVENT",MORE}"#.replace("EVENT", event).replace("MORE", more)
+}
+
+test "tool_callbacks: test_notification_hook_callback" {
+    let input = event_input("Notification", r#""message":"Task completed","notification_type":"info""#)
+    let output = HookOutput { hook_specific_output: .Some(.Notification { additional_context: .Some("Notification processed") }) }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let done = run_hook(input, "", .Ok(output))?
+        let .Some(asked) = done.hook else { fail Error.Failed { message: "not asked" } }
+        assert asked.input.hook_event_name == "Notification"
+        assert asked.input.event is .Notification { .. }
+        if asked.input.event is .Notification { message, .. } { assert message == "Task completed" }
+        assert same_json(dig(done.reply, "response"), r#"{"hookSpecificOutput":{"hookEventName":"Notification","additionalContext":"Notification processed"}}"#)?
+    }
+}
+
+test "tool_callbacks: test_permission_request_hook_callback" {
+    let input = event_input("PermissionRequest", r#""tool_name":"Bash","tool_input":{"command":"ls"}"#)
+    let output = HookOutput { hook_specific_output: .Some(.PermissionRequest { decision: value(r#"{"type":"allow"}"#)? }) }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert same_json(hook_answer(input, "", output)?, r#"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"type":"allow"}}}"#)?
+    }
+}
+
+test "tool_callbacks: test_subagent_start_hook_callback" {
+    let input = event_input("SubagentStart", r#""agent_id":"agent-42","agent_type":"researcher""#)
+    let output = HookOutput { hook_specific_output: .Some(.SubagentStart { additional_context: .Some("Subagent approved") }) }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert same_json(hook_answer(input, "", output)?, r#"{"hookSpecificOutput":{"hookEventName":"SubagentStart","additionalContext":"Subagent approved"}}"#)?
+    }
+}
+
+test "tool_callbacks: test_post_tool_use_hook_with_updated_mcp_output" {
+    let input = event_input("PostToolUse", r#""tool_name":"mcp_tool","tool_input":{},"tool_response":"original output","tool_use_id":"tu-123""#)
+    let output = HookOutput { hook_specific_output: .Some(.PostToolUse { updated_mcp_tool_output: .Some(value(r#"{"result":"modified output"}"#)?) }) }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert same_json(dig(hook_answer(input, "tu-123", output)?, "hookSpecificOutput.updatedMCPToolOutput"), r#"{"result":"modified output"}"#)?
+    }
+}
+
+test "tool_callbacks: test_pre_tool_use_hook_with_additional_context" {
+    let input = event_input("PreToolUse", r#""tool_name":"Bash","tool_input":{"command":"ls"},"tool_use_id":"tu-456""#)
+    let output = HookOutput { hook_specific_output: .Some(.PreToolUse { permission_decision: .Some("allow"), additional_context: .Some("Extra context for Claude") }) }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let answer = hook_answer(input, "tu-456", output)?
+        assert dig(answer, "hookSpecificOutput.additionalContext") == json_str("Extra context for Claude")
+        assert dig(answer, "hookSpecificOutput.permissionDecision") == json_str("allow")
+    }
+}
+
+test "tool_callbacks: test_new_hook_events_registered_in_hooks_config" {
+    let events = ["Notification", "SubagentStart", "PermissionRequest"]
+    let hooks: Map<str, Vec<HookMatcher>> = Map.new()
+    for event in events { hooks.insert(event.clone(), [HookMatcher { hooks: ["noop"] }]) }
+    let config = hooks_config(Options { hooks })
+    assert json_keys(config) == events
+    assert dig(config, "PermissionRequest.0.hookCallbackIds") == json_strs(["hook_2"])
+}

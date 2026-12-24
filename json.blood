@@ -1,0 +1,200 @@
+namespace claude_agents
+
+/// The Python name of `v`'s type, as upstream's error messages spell it.
+priv fn python_type_name(v: std.json.Value) -> str {
+    match v {
+        .Null => "NoneType",
+        .Bool { .. } => "bool",
+        .Number { value } => if value.text.contains(".") || value.text.contains("e") || value.text.contains("E") { "float" } else { "int" },
+        .Str { .. } => "str",
+        .List { .. } => "list",
+        .Object { .. } => "dict",
+    }
+}
+
+priv fn json_str(s: str) -> std.json.Value { .Str { value: s.clone() } }
+
+priv fn json_bool(b: bool) -> std.json.Value { .Bool { value: b } }
+
+priv fn json_strs(items: [str]) -> std.json.Value {
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for s in items { out.push(json_str(s)) }
+    .List { items: out }
+}
+
+priv fn json_list(items: [std.json.Value]) -> std.json.Value {
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for v in items { out.push(v.clone()) }
+    .List { items: out }
+}
+
+priv fn json_empty_object() -> std.json.Value { std.json.object().finish() }
+
+/// `v[key]` unless it is absent or `null`.
+priv fn json_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if v.get_view(key) is .Some(found) && !found.is_null() { .Some(found.to_owned()) } else { .None }
+}
+
+/// `v[key]`, `null` included.
+priv fn json_member(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if v.get_view(key) is .Some(found) { .Some(found.to_owned()) } else { .None }
+}
+
+priv fn json_str_field(v: std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(found) { found.as_str() } else { .None }
+}
+
+priv fn json_bool_field(v: std.json.Value, key: str) -> Option<bool> {
+    if v.get_view(key) is .Some(found) { found.as_bool() } else { .None }
+}
+
+/// The integer in `v`; `1200.0` counts, as it does in Python.
+priv fn json_i64(v: std.json.Value) -> Option<i64> {
+    if v.as_i64() is .Some(n) { return .Some(n) }
+    if v.as_f64() is .Some(f) { .Some(f.to_i64()) } else { .None }
+}
+
+priv fn json_i64_field(v: std.json.Value, key: str) -> Option<i64> {
+    if v.get_view(key) is .Some(found) { json_i64(found) } else { .None }
+}
+
+priv fn json_f64_field(v: std.json.Value, key: str) -> Option<f64> {
+    if v.get_view(key) is .Some(found) { found.as_f64() } else { .None }
+}
+
+/// The strings of the list `v[key]`, skipping anything else in it.
+priv fn json_strs_field(v: std.json.Value, key: str) -> Option<Vec<str>> {
+    if v.get_view(key) is .Some(found) { json_as_strs(found) } else { .None }
+}
+
+priv fn json_as_strs(v: std.json.Value) -> Option<Vec<str>> {
+    match v {
+        .List { items } => {
+            let out: Vec<str> = []
+            for i in 0..items.len() {
+                if items.get(i).as_str() is .Some(s) { out.push(s.clone()) }
+            }
+            .Some(out)
+        },
+        _ => .None,
+    }
+}
+
+priv fn json_items(v: std.json.Value) -> Vec<std.json.Value> {
+    match v {
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() { out.push(items.get(i).clone()) }
+            out
+        },
+        _ => [],
+    }
+}
+
+priv fn json_keys(v: std.json.Value) -> Vec<str> {
+    match v {
+        .Object { keys, .. } => {
+            let out: Vec<str> = []
+            for i in 0..keys.len() { out.push(keys.get(i).clone()) }
+            out
+        },
+        _ => [],
+    }
+}
+
+/// Whether Python would take `v` as true.
+priv fn json_truthy(v: std.json.Value) -> bool {
+    match v {
+        .Null => false,
+        .Bool { value } => value,
+        .Number { .. } => v.as_f64() != .Some(0.0),
+        .Str { value } => !value.is_empty(),
+        _ => v.len() > 0,
+    }
+}
+
+/// `v` with `key` set, keeping its place when it was already there.
+priv fn json_with(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    let placed = false
+    for k in json_keys(v) {
+        if k == key {
+            if !placed { out.push(key, value) }
+            placed = true
+        } else if v.get_view(k) is .Some(old) {
+            out.push(k, old)
+        }
+    }
+    if !placed { out.push(key, value) }
+    out.finish()
+}
+
+/// `v` with these members set, each in the place it had, and without those in `dropped`.
+priv fn json_updated(v: std.json.Value, changes: Vec<(str, std.json.Value)>, dropped: Vec<str>) -> std.json.Value {
+    let left: Map<str, std.json.Value> = Map.new()
+    for (key, value) in changes { left.insert(key.clone(), value.clone()) }
+    let out = std.json.object()
+    for key in json_keys(v) {
+        if dropped.contains(key) { continue }
+        if left.shift_remove(key) is .Some(value) { out.push(key, value) } else if v.get_view(key) is .Some(old) { out.push(key, old) }
+    }
+    left.for_each({ key, value => out.push(key, value) })
+    out.finish()
+}
+
+priv fn json_without(v: std.json.Value, key: str) -> std.json.Value {
+    let out = std.json.object()
+    for k in json_keys(v) {
+        if k != key && v.get_view(k) is .Some(old) { out.push(k, old) }
+    }
+    out.finish()
+}
+
+priv fn push_str_if(mut o: std.json.ObjectBuilder, key: str, value: Option<str>) {
+    if value is .Some(s) { o.push(key, json_str(s)) }
+}
+
+priv fn push_bool_if(mut o: std.json.ObjectBuilder, key: str, value: Option<bool>) {
+    if value is .Some(b) { o.push(key, json_bool(b)) }
+}
+
+priv fn push_i64_if(mut o: std.json.ObjectBuilder, key: str, value: Option<i64>) {
+    if value is .Some(n) { o.push(key, std.json.Value.from_i64(n)) }
+}
+
+priv fn push_value_if(mut o: std.json.ObjectBuilder, key: str, value: Option<std.json.Value>) {
+    if value is .Some(v) { o.push(key, v) }
+}
+
+priv fn push_strs_if(mut o: std.json.ObjectBuilder, key: str, value: Option<Vec<str>>) {
+    if value is .Some(items) { o.push(key, json_strs(items)) }
+}
+
+/// Whether two values are the same whatever order their object members come in.
+priv fn json_same(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        .Object { keys, .. } => {
+            if !b.is_object() || a.len() != b.len() { return false }
+            for i in 0..keys.len() {
+                let key = keys.get(i)
+                let left = a.get_view(key)
+                let right = b.get_view(key)
+                if left is .Some(x) && right is .Some(y) {
+                    if !json_same(x, y) { return false }
+                } else { return false }
+            }
+            true
+        },
+        .List { items } => {
+            if !b.is_array() || a.len() != b.len() { return false }
+            for i in 0..items.len() {
+                if b.at_view(i) is .Some(y) {
+                    if !json_same(items.get(i), y) { return false }
+                } else { return false }
+            }
+            true
+        },
+        .Number { .. } => a == b || (b.is_number() && a.as_f64() == b.as_f64()),
+        _ => a == b,
+    }
+}

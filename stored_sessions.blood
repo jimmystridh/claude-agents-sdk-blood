@@ -1,0 +1,161 @@
+namespace claude_agents
+
+/// How many transcripts are loaded at once, so that a long list doesn't swamp the store.
+priv const LOADS_AT_ONCE: u64 = 16
+
+/// The sessions of a project in the store, newest first, as `list_sessions` gives those on disk.
+///
+/// When the store keeps summaries, only sessions without a fresh one are loaded, and then only those
+/// on the page. Otherwise every transcript of the project is loaded.
+pub fn list_stored_sessions(directory: Option<str> = .None, limit: Option<u64> = .None, offset: u64 = 0) -> Vec<SessionInfo> needs { SessionStore, std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let path = canonical_path(directory ?? ".")
+    let key = project_key_of(path)
+    let listing = supported<Vec<StoredSession>>(try SessionStore.list_sessions(key))?
+    let summaries = supported<Vec<SessionSummary>>(try SessionStore.list_session_summaries(key))?
+    if summaries is .Some(kept) { return page_from_summaries(kept, listing, key, path, limit, offset) }
+    let .Some(sessions) = listing else {
+        fail .Invalid { message: "session_store implements neither list_session_summaries() nor list_sessions() -- cannot list sessions. Provide a store with at least one of those methods." }
+    }
+    let infos: Vec<SessionInfo> = []
+    for info in load_infos(sessions, key, path) { if info is .Some(i) { infos.push(i.clone()) } }
+    page_of(newest_first(infos), limit, offset)
+}
+
+/// What the store answered, or `.None` when it leaves the operation out.
+priv fn supported<T>(move answer: Result<T, SessionStore.Error>) -> Option<T> fails { Error } {
+    match answer {
+        .Ok(value) => .Some(move value),
+        .Err(e) => if e is .NotSupported { .None } else { fail store_failure(e) },
+    }
+}
+
+/// A place in the list: a session whose summary is fresh, or one that has to be loaded.
+priv struct ListedSession { session: StoredSession, info: Option<SessionInfo> }
+
+priv fn page_from_summaries(summaries: Vec<SessionSummary>, listing: Option<Vec<StoredSession>>, key: str, path: str, limit: Option<u64>, offset: u64) -> Vec<SessionInfo> needs { SessionStore, std.tasks.Tasks } {
+    let modified: Map<str, i64> = Map.new()
+    for s in listing ?? [] { modified.insert(s.session_id.clone(), s.modified) }
+    let rows: Vec<ListedSession> = []
+    let settled: Set<str> = Set.new()
+    for s in summaries {
+        // Without a listing there is nothing to compare with. With one, a session it leaves out is gone.
+        if listing.is_some() && s.modified < (modified.lookup(s.session_id) ?? std.i64.MAX) { continue }
+        let _ = settled.insert(s.session_id.clone())
+        if info_from_summary(s, .Some(path.clone())) is .Some(info) { rows.push(ListedSession { session: StoredSession { session_id: s.session_id.clone(), modified: s.modified }, info: .Some(info.clone()) }) }
+    }
+    for s in listing ?? [] { if !settled.contains(s.session_id) { rows.push(ListedSession { session: s.clone(), info: .None }) } }
+    rows.sort_by({ a, b => b.session.modified.cmp(a.session.modified) })
+    let page = page_of(rows, limit, offset)
+    let missing: Vec<StoredSession> = [row.session.clone() for row in page if row.info.is_none()]
+    let loaded = load_infos(missing, key, path)
+    let out: Vec<SessionInfo> = []
+    let next: u64 = 0
+    for row in page {
+        let info = row.info.clone()
+        if info.is_none() {
+            info = loaded[next].clone()
+            next += 1
+        }
+        if info is .Some(i) { out.push(i.clone()) }
+    }
+    out
+}
+
+/// What the transcripts of these sessions say about them, in the same order. One that can't be loaded
+/// stays in the list without a summary.
+priv fn load_infos(sessions: Vec<StoredSession>, key: str, path: str) -> Vec<Option<SessionInfo>> needs { SessionStore, std.tasks.Tasks } {
+    std.tasks.for_n_bounded<Option<SessionInfo>>(sessions.len(), LOADS_AT_ONCE, { i =>
+        let s = sessions[i].clone()
+        let loaded = try SessionStore.load(SessionKey { project_key: key.clone(), session_id: s.session_id.clone() })
+        match loaded {
+            .Ok(entries) => info_from_entries(s.session_id, entries ?? [], s.modified, path),
+            .Err(_) => Option.Some(SessionInfo { session_id: s.session_id.clone(), summary: "", last_modified: s.modified }),
+        }
+    })
+}
+
+priv fn info_from_entries(session_id: str, entries: Vec<std.json.Value>, modified: i64, path: str) -> Option<SessionInfo> {
+    if entries.is_empty() { return .None }
+    session_info_from(session_id, ends_of(jsonl_of(entries), modified), .Some(path.clone()))
+}
+
+/// The entries as lines of JSON. A store may give their members in another order, and readers look for
+/// `type` at the start of a line.
+priv fn jsonl_of(entries: Vec<std.json.Value>) -> str {
+    let out = ""
+    for e in entries {
+        let line = if json_member(e, "type") is .Some(kind) { json_type_first(e, kind) } else { e.clone() }
+        out.push(line.encode())
+        out.push("\n")
+    }
+    out
+}
+
+priv fn json_type_first(entry: std.json.Value, kind: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    out.push("type", kind)
+    for key in json_keys(entry) { if key != "type" && entry.get_view(key) is .Some(value) { out.push(key, value) } }
+    out.finish()
+}
+
+/// The key of a session in the project at `directory`, by default the working directory.
+priv fn stored_key(session_id: str, directory: Option<str>, subpath: Option<str> = .None) -> SessionKey needs { std.sys.Fs } { SessionKey { project_key: project_key(directory), session_id: session_id.clone(), subpath: subpath.clone() } }
+
+priv fn load_stored(key: SessionKey) -> Vec<std.json.Value> needs { SessionStore } fails { Error } {
+    let loaded = try SessionStore.load(key)
+    match loaded {
+        .Ok(entries) => entries ?? [],
+        .Err(e) => fail store_failure(e),
+    }
+}
+
+/// What `list_stored_sessions` says about one session, except that it was last changed when its last
+/// entry says.
+pub fn stored_session_info(session_id: str, directory: Option<str> = .None) -> Option<SessionInfo> needs { SessionStore, std.sys.Fs, std.sys.Clock } fails { Error } {
+    if !is_uuid(session_id) { return .None }
+    let entries = load_stored(stored_key(session_id, directory))?
+    if entries.is_empty() { return .None }
+    let modified = timestamp_ms(json_str_field(entries[entries.len() - 1], "timestamp") ?? "") ?? wall_ms()
+    info_from_entries(session_id, entries, modified, canonical_path(directory ?? "."))
+}
+
+/// The conversation of a session in the store, as `session_messages` gives those on disk.
+pub fn stored_session_messages(session_id: str, directory: Option<str> = .None, limit: Option<u64> = .None, offset: u64 = 0) -> Vec<SessionMessage> needs { SessionStore, std.sys.Fs } fails { Error } {
+    if !is_uuid(session_id) { return [] }
+    messages_of(load_stored(stored_key(session_id, directory))?, limit, offset)
+}
+
+/// The ids of the subagents a stored session started.
+pub fn list_stored_subagents(session_id: str, directory: Option<str> = .None) -> Vec<str> needs { SessionStore, std.sys.Fs } fails { Error } {
+    if !is_uuid(session_id) { return [] }
+    let .Some(subpaths) = supported<Vec<str>>(try SessionStore.list_subkeys(stored_key(session_id, directory)))? else {
+        fail .Invalid { message: "session_store does not implement list_subkeys() -- cannot list subagents. Provide a store with a list_subkeys() method." }
+    }
+    let ids: Vec<str> = []
+    for path in subpaths { if agent_in(path) is .Some(id) && !ids.contains(id) { ids.push(id.clone()) } }
+    ids
+}
+
+/// The subagent whose transcript is at this subpath.
+priv fn agent_in(subpath: str) -> Option<str> {
+    if !subpath.starts_with("subagents/") { return .None }
+    let parts = subpath.split("/")
+    let name = parts[parts.len() - 1].clone()
+    if name.starts_with("agent-") { .Some(name["agent-".len()..name.len()].clone()) } else { .None }
+}
+
+/// The conversation of a subagent in the store, as `subagent_messages` gives those on disk.
+pub fn stored_subagent_messages(session_id: str, agent_id: str, directory: Option<str> = .None, limit: Option<u64> = .None, offset: u64 = 0) -> Vec<SessionMessage> needs { SessionStore, std.sys.Fs } fails { Error } {
+    if !is_uuid(session_id) || agent_id.is_empty() { return [] }
+    let subpath = "subagents/agent-$agent_id"
+    if supported<Vec<str>>(try SessionStore.list_subkeys(stored_key(session_id, directory)))? is .Some(subpaths) {
+        let found: Option<str> = .None
+        for path in subpaths { if found.is_none() && agent_in(path) == .Some(agent_id.clone()) { found = .Some(path.clone()) } }
+        let .Some(path) = found else { return [] }
+        subpath = path
+    }
+    let entries = load_stored(stored_key(session_id, directory, .Some(subpath)))?
+    let metadata: std.json.Value = .Null
+    for e in entries { if json_str_field(e, "type") == .Some("agent_metadata") { metadata = e.clone() } }
+    subagent_messages_of(entries, AgentOrigin.from_metadata(metadata), limit, offset)
+}

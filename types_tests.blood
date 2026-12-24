@@ -1,0 +1,567 @@
+namespace claude_agents
+
+test "types: test_effort_level_is_exported" {
+    let levels: Vec<Effort> = [.Low, .Medium, .High, .Xhigh, .Max]
+    let names: Vec<str> = [l.as_str() for l in levels]
+    assert names == ["low", "medium", "high", "xhigh", "max"]
+}
+
+test "types: test_sandbox_ignore_violations_is_command_pattern_map" {
+    let violations: Map<str, Vec<str>> = Map.new()
+    violations.insert("npm test", ["registry.npmjs.org"])
+    let settings = SandboxSettings { ignore_violations: .Some(violations) }
+    assert same_json(settings.to_json(), r#"{"ignoreViolations":{"npm test":["registry.npmjs.org"]}}"#)?
+}
+
+test "types: test_from_dict_to_dict_roundtrip_add_rules" {
+    let wire = r#"{"type":"addRules","destination":"localSettings","behavior":"allow","rules":[{"toolName":"Bash","ruleContent":"npm *"},{"toolName":"Read"}]}"#
+    let update = PermissionUpdate.from_json(value(wire)?)
+    assert update.kind == "addRules"
+    assert update.destination == .Some("localSettings")
+    assert update.behavior == .Some("allow")
+    assert update.rules == .Some([
+        PermissionRule { tool_name: "Bash", rule_content: .Some("npm *") },
+        PermissionRule { tool_name: "Read" },
+    ])
+    assert same_json(update.to_json()?, wire)?
+}
+
+test "types: test_whole_tool_rule_has_no_rule_content_key" {
+    let update = PermissionUpdate {
+        kind: "addRules",
+        rules: .Some([PermissionRule { tool_name: "WebSearch" }]),
+        behavior: .Some("allow"),
+        destination: .Some("localSettings"),
+    }
+    assert same_json(update.to_json()?, r#"{"type":"addRules","destination":"localSettings","behavior":"allow","rules":[{"toolName":"WebSearch"}]}"#)?
+}
+
+test "types: test_empty_rule_content_is_sent_as_is" {
+    let update = PermissionUpdate {
+        kind: "addRules",
+        rules: .Some([PermissionRule { tool_name: "Bash", rule_content: .Some("") }]),
+        behavior: .Some("deny"),
+        destination: .Some("session"),
+    }
+    assert same_json(dig(update.to_json()?, "rules"), r#"[{"toolName":"Bash","ruleContent":""}]"#)?
+}
+
+priv fn read_rule() -> Option<Vec<PermissionRule>> { .Some([PermissionRule { tool_name: "Read" }]) }
+
+test "types: test_missing_destination_is_sent_as_session" {
+    let updates: Vec<PermissionUpdate> = [
+        PermissionUpdate { kind: "addRules", rules: read_rule(), behavior: .Some("allow") },
+        PermissionUpdate { kind: "replaceRules", rules: read_rule(), behavior: .Some("deny") },
+        PermissionUpdate { kind: "removeRules", rules: read_rule(), behavior: .Some("allow") },
+        PermissionUpdate { kind: "setMode", mode: .Some("acceptEdits") },
+        PermissionUpdate { kind: "addDirectories", directories: .Some(["/tmp/a"]) },
+        PermissionUpdate { kind: "removeDirectories", directories: .Some(["/tmp/a"]) },
+    ]
+    for u in updates { assert json_str_field(u.to_json()?, "destination") == .Some("session") }
+}
+
+test "types: test_missing_required_field_raises" {
+    let updates: Vec<(PermissionUpdate, str)> = [
+        (PermissionUpdate { kind: "addRules", behavior: .Some("allow") }, "rules"),
+        (PermissionUpdate { kind: "replaceRules", behavior: .Some("deny") }, "rules"),
+        (PermissionUpdate { kind: "removeRules", behavior: .Some("ask") }, "rules"),
+        (PermissionUpdate { kind: "addRules", rules: read_rule() }, "behavior"),
+        (PermissionUpdate { kind: "replaceRules", rules: read_rule() }, "behavior"),
+        (PermissionUpdate { kind: "removeRules", rules: read_rule() }, "behavior"),
+        (PermissionUpdate { kind: "setMode" }, "mode"),
+        (PermissionUpdate { kind: "addDirectories" }, "directories"),
+        (PermissionUpdate { kind: "removeDirectories" }, "directories"),
+    ]
+    for (u, missing) in updates { assert text_of_failure(try u.to_json()).contains("has no $missing") }
+}
+
+test "types: test_unknown_type_raises" {
+    let update = PermissionUpdate { kind: "addSomething", destination: .Some("session") }
+    assert text_of_failure(try update.to_json()).contains("type 'addSomething', which this version")
+}
+
+test "types: test_cli_suggestion_round_trips_unchanged" {
+    let wires: Vec<str> = [
+        r#"{"type":"addRules","destination":"localSettings","behavior":"allow","rules":[{"toolName":"WebSearch"}]}"#,
+        r#"{"type":"replaceRules","destination":"projectSettings","behavior":"deny","rules":[{"toolName":"Bash","ruleContent":"rm -rf *"}]}"#,
+        r#"{"type":"removeRules","destination":"userSettings","behavior":"ask","rules":[{"toolName":"mcp__server__tool"}]}"#,
+        r#"{"type":"setMode","mode":"plan","destination":"session"}"#,
+        r#"{"type":"removeDirectories","directories":["/tmp/a"],"destination":"localSettings"}"#,
+    ]
+    for wire in wires { assert same_json(PermissionUpdate.from_json(value(wire)?).to_json()?, wire)? }
+}
+
+test "types: test_from_dict_set_mode" {
+    let wire = r#"{"type":"setMode","mode":"acceptEdits","destination":"session"}"#
+    let update = PermissionUpdate.from_json(value(wire)?)
+    assert update.mode == .Some("acceptEdits")
+    assert update.rules.is_none()
+    assert same_json(update.to_json()?, wire)?
+}
+
+test "types: test_from_dict_directories" {
+    let wire = r#"{"type":"addDirectories","directories":["/tmp/a","/tmp/b"],"destination":"userSettings"}"#
+    let update = PermissionUpdate.from_json(value(wire)?)
+    assert update.directories == .Some(["/tmp/a", "/tmp/b"])
+    assert same_json(update.to_json()?, wire)?
+}
+
+test "types: test_user_message_creation" {
+    let msg = UserMessage { content: .Text("Hello, Claude!") }
+    assert msg.content == .Text("Hello, Claude!")
+}
+
+test "types: test_assistant_message_with_text" {
+    let msg = AssistantMessage { content: [.Text(TextBlock { text: "Hello, human!" })], model: "claude-opus-4-1-20250805" }
+    assert msg.content.len() == 1
+    assert msg.content[0] is .Text(t) && t.text == "Hello, human!"
+}
+
+test "types: test_assistant_message_with_thinking" {
+    let msg = AssistantMessage {
+        content: [.Thinking(ThinkingBlock { thinking: "I'm thinking...", signature: "sig-123" })],
+        model: "claude-opus-4-1-20250805",
+    }
+    assert msg.content.len() == 1
+    assert msg.content[0] is .Thinking(t) && t.thinking == "I'm thinking..." && t.signature == "sig-123"
+}
+
+test "types: test_tool_use_block" {
+    let block = ToolUseBlock { id: "tool-123", name: "Read", input: value(r#"{"file_path":"/test.txt"}"#)? }
+    assert block.id == "tool-123"
+    assert block.name == "Read"
+    assert json_str_field(block.input, "file_path") == .Some("/test.txt")
+}
+
+test "types: test_tool_result_block" {
+    let block = ToolResultBlock { tool_use_id: "tool-123", content: .Some(json_str("File contents here")), is_error: .Some(false) }
+    assert block.tool_use_id == "tool-123"
+    assert block.content == .Some(json_str("File contents here"))
+    assert block.is_error == .Some(false)
+}
+
+test "types: test_result_message" {
+    let msg = ResultMessage {
+        subtype: "success",
+        duration_ms: 1500,
+        duration_api_ms: 1200,
+        is_error: false,
+        num_turns: 1,
+        session_id: "session-123",
+        total_cost_usd: .Some(0.01),
+    }
+    assert msg.subtype == "success"
+    assert msg.total_cost_usd == .Some(0.01)
+    assert msg.session_id == "session-123"
+}
+
+test "types: test_default_options" {
+    let options = Options {}
+    assert options.allowed_tools.is_empty()
+    assert options.system_prompt.is_none()
+    assert options.permission_mode.is_none()
+    assert !options.continue_conversation
+    assert options.disallowed_tools.is_empty()
+}
+
+test "types: test_claude_code_options_with_tools" {
+    let options = Options { allowed_tools: ["Read", "Write", "Edit"], disallowed_tools: ["Bash"] }
+    assert options.allowed_tools == ["Read", "Write", "Edit"]
+    assert options.disallowed_tools == ["Bash"]
+}
+
+test "types: test_claude_code_options_with_permission_mode" {
+    for name in ["bypassPermissions", "plan", "default", "acceptEdits", "dontAsk", "auto"] {
+        let options = Options { permission_mode: PermissionMode.from_name(name) }
+        assert options.permission_mode is .Some(mode) && mode.as_str() == name
+    }
+}
+
+test "types: test_claude_code_options_with_system_prompt_string" {
+    let options = Options { system_prompt: .Some(.Text("You are a helpful assistant.")) }
+    assert options.system_prompt == .Some(.Text("You are a helpful assistant."))
+}
+
+test "types: test_claude_code_options_with_system_prompt_preset" {
+    let options = Options { system_prompt: .Some(.ClaudeCode {}) }
+    assert options.system_prompt is .Some(.ClaudeCode { append: .None, exclude_dynamic_sections: .None, snapshot: .None })
+}
+
+test "types: test_claude_code_options_with_system_prompt_preset_and_append" {
+    let options = Options { system_prompt: .Some(.ClaudeCode { append: .Some("Be concise.") }) }
+    assert options.system_prompt is .Some(.ClaudeCode { append: .Some(text), .. }) && text == "Be concise."
+}
+
+test "types: test_claude_code_options_with_system_prompt_preset_exclude_dynamic_sections" {
+    let options = Options { system_prompt: .Some(.ClaudeCode { exclude_dynamic_sections: .Some(true) }) }
+    assert options.system_prompt is .Some(.ClaudeCode { append: .None, exclude_dynamic_sections: .Some(true), snapshot: .None })
+}
+
+test "types: test_claude_code_options_with_system_prompt_preset_snapshot" {
+    let options = Options { system_prompt: .Some(.ClaudeCode { append: .Some("Be concise."), snapshot: .Some(false) }) }
+    assert options.system_prompt is .Some(.ClaudeCode { append: .Some(text), snapshot: .Some(false), .. }) && text == "Be concise."
+}
+
+test "types: test_claude_code_options_with_system_prompt_custom" {
+    let options = Options { system_prompt: .Some(.Custom { prompt: "You are a release bot.", snapshot: .Some(true) }) }
+    assert options.system_prompt is .Some(.Custom { prompt, snapshot: .Some(true) }) && prompt == "You are a release bot."
+}
+
+test "types: test_claude_code_options_with_system_prompt_file" {
+    let options = Options { system_prompt: .Some(.File { path: "/path/to/prompt.md" }) }
+    assert options.system_prompt is .Some(.File { path }) && path == "/path/to/prompt.md"
+}
+
+test "types: test_claude_code_options_with_session_continuation" {
+    let options = Options { continue_conversation: true, resume: .Some("session-123") }
+    assert options.continue_conversation
+    assert options.resume == .Some("session-123")
+}
+
+test "types: test_claude_code_options_with_model_specification" {
+    let options = Options { model: .Some("claude-sonnet-4-5"), permission_prompt_tool_name: .Some("CustomTool") }
+    assert options.model == .Some("claude-sonnet-4-5")
+    assert options.permission_prompt_tool_name == .Some("CustomTool")
+}
+
+/// A hook input over the fields every event has.
+priv fn hook_input(fields: str) -> HookInput fails { std.json.Bad } {
+    let base = "\"session_id\":\"sess-1\",\"transcript_path\":\"/tmp/transcript\",\"cwd\":\"/home/user\""
+    HookInput.from_json(value("{$base,$fields}")?)
+}
+
+test "types: test_notification_hook_input" {
+    let input = hook_input(r#""hook_event_name":"Notification","message":"Task completed","notification_type":"info""#)?
+    assert input.hook_event_name == "Notification"
+    assert input.session_id == "sess-1" && input.transcript_path == "/tmp/transcript" && input.cwd == "/home/user"
+    assert input.event == HookInput.Event.Notification { message: "Task completed", title: .None, notification_type: "info" }
+}
+
+test "types: test_notification_hook_input_with_title" {
+    let input = hook_input(r#""hook_event_name":"Notification","message":"Task completed","notification_type":"info","title":"Success""#)?
+    assert input.event is .Notification { title: .Some(title), .. } && title == "Success"
+}
+
+test "types: test_subagent_start_hook_input" {
+    let input = hook_input(r#""hook_event_name":"SubagentStart","agent_id":"agent-42","agent_type":"researcher""#)?
+    assert input.event is .SubagentStart
+    assert input.agent_id == .Some("agent-42")
+    assert input.agent_type == .Some("researcher")
+}
+
+test "types: test_pre_tool_use_hook_input_with_agent_id" {
+    let call = r#""hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"echo hello"}"#
+    let inside = hook_input("$call,\"tool_use_id\":\"toolu_abc123\",\"agent_id\":\"agent-42\",\"agent_type\":\"researcher\"")?
+    assert inside.agent_id == .Some("agent-42")
+    assert inside.agent_type == .Some("researcher")
+    assert inside.event is .PreToolUse { tool_name, tool_input, tool_use_id } && tool_name == "Bash" && tool_use_id == "toolu_abc123"
+        && json_str_field(tool_input, "command") == .Some("echo hello")
+    let main = hook_input("$call,\"tool_use_id\":\"toolu_def456\"")?
+    assert main.agent_id.is_none()
+}
+
+test "types: test_post_tool_use_hook_input_with_agent_id" {
+    let input = hook_input(r#""hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"echo hello"},"tool_response":{"content":[{"type":"text","text":"hello"}]},"tool_use_id":"toolu_abc123","agent_id":"agent-42""#)?
+    assert input.agent_id == .Some("agent-42")
+    assert input.event is .PostToolUse { tool_response, .. } && dig(tool_response, "content.0.text") == json_str("hello")
+}
+
+test "types: test_permission_request_hook_input" {
+    let input = hook_input(r#""hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"ls"}"#)?
+    assert input.hook_event_name == "PermissionRequest"
+    assert input.event == HookInput.Event.PermissionRequest { tool_name: "Bash", tool_input: value(r#"{"command":"ls"}"#)?, permission_suggestions: .None }
+}
+
+test "types: test_permission_request_hook_input_with_suggestions" {
+    let input = hook_input(r#""hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"ls"},"permission_suggestions":[{"type":"allow","rule":"Bash(*)"}]"#)?
+    assert input.event is .PermissionRequest { permission_suggestions: .Some(s), .. } && s.len() == 1
+}
+
+/// The JSON of a hook's answer for one event.
+priv fn specific(output: HookSpecificOutput) -> std.json.Value {
+    dig(HookOutput { hook_specific_output: .Some(output.clone()) }.to_json(), "hookSpecificOutput")
+}
+
+test "types: test_notification_hook_specific_output" {
+    assert same_json(specific(.Notification { additional_context: .Some("Extra info") }), r#"{"hookEventName":"Notification","additionalContext":"Extra info"}"#)?
+}
+
+test "types: test_subagent_start_hook_specific_output" {
+    assert same_json(specific(.SubagentStart { additional_context: .Some("Starting subagent for research") }), r#"{"hookEventName":"SubagentStart","additionalContext":"Starting subagent for research"}"#)?
+}
+
+test "types: test_permission_request_hook_specific_output" {
+    assert same_json(specific(.PermissionRequest { decision: value(r#"{"type":"allow"}"#)? }), r#"{"hookEventName":"PermissionRequest","decision":{"type":"allow"}}"#)?
+}
+
+test "types: test_pre_tool_use_output_has_additional_context" {
+    assert same_json(specific(.PreToolUse { additional_context: .Some("context for claude") }), r#"{"hookEventName":"PreToolUse","additionalContext":"context for claude"}"#)?
+}
+
+test "types: test_post_tool_use_output_has_updated_mcp_tool_output" {
+    assert same_json(specific(.PostToolUse { updated_mcp_tool_output: .Some(value(r#"{"result":"modified"}"#)?) }), r#"{"hookEventName":"PostToolUse","updatedMCPToolOutput":{"result":"modified"}}"#)?
+}
+
+test "types: test_post_tool_use_output_has_updated_tool_output" {
+    let replaced = r#"{"stdout":"replaced","stderr":"","interrupted":false}"#
+    assert same_json(dig(specific(.PostToolUse { updated_tool_output: .Some(value(replaced)?) }), "updatedToolOutput"), replaced)?
+}
+
+test "types: test_user_prompt_submit_output_session_title_and_suppress" {
+    assert same_json(
+        specific(.UserPromptSubmit { session_title: .Some("Refactor auth"), suppress_original_prompt: .Some(true) }),
+        r#"{"hookEventName":"UserPromptSubmit","sessionTitle":"Refactor auth","suppressOriginalPrompt":true}"#,
+    )?
+}
+
+test "types: test_session_start_output_fields" {
+    let output = HookSpecificOutput.SessionStart {
+        additional_context: .Some("ctx"),
+        initial_user_message: .Some("Run the test suite"),
+        session_title: .Some("auth-refactor"),
+        watch_paths: .Some(["/repo/.envrc"]),
+        reload_skills: .Some(true),
+    }
+    assert same_json(specific(output), r#"{"hookEventName":"SessionStart","additionalContext":"ctx","initialUserMessage":"Run the test suite","sessionTitle":"auth-refactor","watchPaths":["/repo/.envrc"],"reloadSkills":true}"#)?
+}
+
+/// Every event-specific output with all of its fields set, and the keys TypeScript gives it.
+priv fn full_outputs() -> Vec<(HookSpecificOutput, Vec<str>)> {
+    let text: Option<str> = .Some("x")
+    [
+        (.UserPromptSubmit { additional_context: text.clone(), session_title: text.clone(), suppress_original_prompt: .Some(true) }, ["additionalContext", "sessionTitle", "suppressOriginalPrompt"]),
+        (.UserPromptExpansion { additional_context: text.clone(), suppress_original_prompt: .Some(true) }, ["additionalContext", "suppressOriginalPrompt"]),
+        (.SessionStart { additional_context: text.clone(), initial_user_message: text.clone(), session_title: text.clone(), watch_paths: .Some(["x"]), reload_skills: .Some(true) }, ["additionalContext", "initialUserMessage", "sessionTitle", "watchPaths", "reloadSkills"]),
+        (.PostToolBatch { additional_context: text.clone() }, ["additionalContext"]),
+        (.Stop { additional_context: text.clone() }, ["additionalContext"]),
+        (.SubagentStop { additional_context: text.clone() }, ["additionalContext"]),
+        (.PermissionDenied { retry: .Some(true) }, ["retry"]),
+        (.PreModelSwitch { permission_decision: text.clone(), permission_decision_reason: text.clone() }, ["permissionDecision", "permissionDecisionReason"]),
+        (.PostModelSwitch { additional_context: text.clone() }, ["additionalContext"]),
+        (.Elicitation { action: text.clone(), content: .Some(json_empty_object()) }, ["action", "content"]),
+        (.ElicitationResult { action: text.clone(), content: .Some(json_empty_object()) }, ["action", "content"]),
+        (.CwdChanged { watch_paths: .Some(["x"]) }, ["watchPaths"]),
+        (.FileChanged { watch_paths: .Some(["x"]) }, ["watchPaths"]),
+        (.WorktreeCreate { worktree_path: "x" }, ["worktreePath"]),
+        (.MessageDisplay { display_content: text.clone() }, ["displayContent"]),
+    ]
+}
+
+/// Every event-specific output with only what it needs.
+priv fn bare_outputs() -> Vec<HookSpecificOutput> {
+    [
+        .PreToolUse {}, .PostToolUse {}, .PostToolUseFailure {}, .UserPromptSubmit {}, .UserPromptExpansion {}, .SessionStart {},
+        .Notification {}, .SubagentStart {}, .PermissionRequest { decision: .Null }, .PostToolBatch {}, .Stop {}, .SubagentStop {},
+        .PermissionDenied {}, .PreModelSwitch {}, .PostModelSwitch {}, .Elicitation {}, .ElicitationResult {}, .CwdChanged {},
+        .FileChanged {}, .WorktreeCreate { worktree_path: "x" }, .MessageDisplay {},
+    ]
+}
+
+test "types: test_output_key_sets_match_typescript" {
+    for (output, expected) in full_outputs() {
+        let keys = json_keys(specific(output))
+        assert keys[0] == "hookEventName"
+        let _ = keys.remove(0)?
+        assert keys == expected
+    }
+    for output in bare_outputs() {
+        let keys = json_keys(specific(output))
+        let needed: u64 = if output is .WorktreeCreate { .. } | .PermissionRequest { .. } { 2 } else { 1 }
+        assert keys.len() == needed
+    }
+}
+
+test "types: test_hook_specific_output_members_have_distinct_event_names" {
+    let names: Set<str> = Set.new()
+    for output in bare_outputs() { assert names.insert(json_str_field(specific(output), "hookEventName") ?? "") }
+    assert names.len() == 21
+}
+
+test "types: test_base_hook_input_prompt_id_and_effort" {
+    let input = hook_input(r#""prompt_id":"550e8400-e29b-41d4-a716-446655440000","effort":{"level":"high"},"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"ls"},"tool_use_id":"toolu_1""#)?
+    assert input.prompt_id == .Some("550e8400-e29b-41d4-a716-446655440000")
+    assert input.effort == .Some("high")
+}
+
+test "types: test_base_hook_input_new_fields_are_optional" {
+    let input = hook_input(r#""hook_event_name":"SubagentStart""#)?
+    assert input.prompt_id.is_none()
+    assert input.effort.is_none()
+}
+
+test "types: test_post_tool_use_duration_ms" {
+    let input = hook_input(r#""hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"ls"},"tool_response":{"stdout":""},"tool_use_id":"toolu_1","duration_ms":12"#)?
+    assert input.event is .PostToolUse { duration_ms: .Some(12), .. }
+    let failed = hook_input(r#""hook_event_name":"PostToolUseFailure","tool_name":"Bash","tool_input":{},"tool_use_id":"toolu_1","error":"no""#)?
+    assert failed.event is .PostToolUseFailure { duration_ms: .None, .. }
+}
+
+test "types: test_stop_hook_input_background_work" {
+    let input = hook_input(r#""hook_event_name":"Stop","stop_hook_active":false,"last_assistant_message":"Done.","background_tasks":[{"id":"task-1","type":"shell","status":"running","description":"npm test","command":"npm test"}],"session_crons":[{"id":"cron-1","schedule":"0 9 * * 1-5","recurring":true,"prompt":"check CI"}]"#)?
+    assert input.event is .Stop { last_assistant_message: .Some(said), background_tasks: .Some(tasks), session_crons: .Some(crons), .. }
+        && said == "Done." && tasks[0].command == .Some("npm test") && tasks[0].kind == "shell" && crons[0].recurring
+}
+
+test "types: test_subagent_stop_hook_input_fields_are_optional" {
+    let stop = hook_input(r#""hook_event_name":"Stop","stop_hook_active":true"#)?
+    assert stop.event == HookInput.Event.Stop { stop_hook_active: true, last_assistant_message: .None, background_tasks: .None, session_crons: .None }
+    let subagent = hook_input(r#""hook_event_name":"SubagentStop","stop_hook_active":true,"agent_transcript_path":"/t""#)?
+    assert subagent.event == HookInput.Event.SubagentStop { stop_hook_active: true, agent_transcript_path: "/t", last_assistant_message: .None, background_tasks: .None, session_crons: .None }
+}
+
+test "types: test_background_work_summary_key_sets" {
+    let input = hook_input(r#""hook_event_name":"Stop","stop_hook_active":false,"background_tasks":[{"id":"a","type":"b","status":"c","description":"d"},{"id":"a","type":"b","status":"c","description":"d","command":"e","agent_type":"f","server":"g","tool":"h","name":"i"}],"session_crons":[{"id":"a","schedule":"b","recurring":false,"prompt":"c"}]"#)?
+    let bare = BackgroundTaskSummary { id: "a", kind: "b", status: "c", description: "d", command: .None, agent_type: .None, server: .None, tool: .None, name: .None }
+    let full = BackgroundTaskSummary { command: .Some("e"), agent_type: .Some("f"), server: .Some("g"), tool: .Some("h"), name: .Some("i"), ..bare.clone() }
+    assert input.event is .Stop { background_tasks: .Some(tasks), session_crons: .Some(crons), .. }
+        && tasks[0] == bare && tasks[1] == full
+        && crons[0] == SessionCronSummary { id: "a", schedule: "b", recurring: false, prompt: "c" }
+}
+
+priv fn init_frame() -> str {
+    r#"{"type":"system","subtype":"init","uuid":"u1","session_id":"s1","apiKeySource":"none","claude_code_version":"2.1.284","cwd":"/repo","tools":["Bash"],"mcp_servers":[{"name":"docs","status":"connected"}],"model":"claude-sonnet-5","permissionMode":"default","slash_commands":["compact"],"output_style":"default","skills":[],"plugins":[]}"#
+}
+
+@derive(Copy)
+priv struct NotInit {}
+
+priv fn init_from(text: str) -> SystemInit fails { Error, std.json.Bad, NotThatMessage, NotInit } {
+    let message = system_from(text)?
+    if message.init() is .Some(init) { init.clone() } else { fail NotInit {} }
+}
+
+test "types: test_key_sets_match_typescript" {
+    let init = init_from(init_frame())?
+    assert init.uuid == "u1" && init.session_id == "s1" && init.api_key_source == "none" && init.claude_code_version == "2.1.284"
+    assert init.cwd == "/repo" && init.tools == ["Bash"] && init.model == "claude-sonnet-5" && init.permission_mode == "default"
+    assert init.slash_commands == ["compact"] && init.output_style == "default" && init.skills.is_empty() && init.plugins.is_empty()
+    assert init.agents.is_none() && init.betas.is_none() && init.terminal_slash_commands.is_none() && init.plugin_errors.is_none()
+    assert init.fast_mode_state.is_none() && init.fast_mode_disabled_reason.is_none() && init.capabilities.is_none()
+    let extra = r#""agents":["a"],"betas":["b"],"terminal_slash_commands":["c"],"plugin_errors":[{"plugin":"p","type":"t","message":"m"}],"fast_mode_state":"on","fast_mode_disabled_reason":"x","capabilities":["d"]}"#
+    let full = init_from("${init_frame()[0..init_frame().len() - 1]},$extra")?
+    assert full.agents == .Some(["a"]) && full.betas == .Some(["b"]) && full.terminal_slash_commands == .Some(["c"])
+    assert full.plugin_errors is .Some(errors) && errors.len() == 1
+    assert full.fast_mode_state == .Some("on") && full.fast_mode_disabled_reason == .Some("x") && full.capabilities == .Some(["d"])
+}
+
+test "types: test_nested_key_sets" {
+    let text = init_frame().replace(r#""plugins":[]"#, r#""plugins":[{"name":"p","path":"/p"},{"name":"q","path":"/q","version":"1"}],"plugin_errors":[{"plugin":"p","type":"t","message":"m"},{"plugin":"p","type":"t","message":"m","path":"/p"}]"#)
+        .replace(r#""status":"connected"}"#, r#""status":"connected"},{"name":"more","status":"pending","source":"project"}"#)
+    let init = init_from(text)?
+    assert init.mcp_servers[0] == SystemInit.McpServer { name: "docs", status: "connected", source: .None }
+    assert init.mcp_servers[1].source == .Some("project")
+    assert init.plugins[0] == SystemInit.Plugin { name: "p", path: "/p", version: .None }
+    assert init.plugins[1].version == .Some("1")
+    assert init.plugin_errors is .Some(errors)
+        && errors[0] == SystemInit.PluginError { plugin: "p", kind: "t", message: "m", path: .None } && errors[1].path == .Some("/p")
+}
+
+test "types: test_init_frame_still_parses_to_plain_system_message" {
+    let message = system_from(init_frame())?
+    assert message.detail is .Other
+    assert message.data == value(init_frame())?
+    let init = init_from(init_frame())?
+    assert init.mcp_servers[0].status == "connected"
+    assert init.capabilities.is_none()
+}
+
+test "types: test_mcp_server_status_connected" {
+    let status = McpServerStatus.from_json(value(r#"{"name":"my-server","status":"connected","serverInfo":{"name":"my-server","version":"1.2.3"},"config":{"type":"http","url":"https://example.com"},"scope":"project","tools":[{"name":"greet","description":"Greet a user","annotations":{"readOnly":true,"destructive":false,"openWorld":false}}]}"#)?)
+    assert status.name == "my-server"
+    assert status.status == "connected"
+    assert status.server_info is .Some(info) && info.version == "1.2.3"
+    assert status.scope == .Some("project")
+    assert status.tools == .Some([McpServerStatus.Tool { name: "greet", description: .Some("Greet a user"), read_only: .Some(true), destructive: .Some(false), open_world: .Some(false) }])
+}
+
+test "types: test_mcp_server_status_minimal" {
+    let status = McpServerStatus.from_json(value(r#"{"name":"pending-server","status":"pending"}"#)?)
+    assert status == McpServerStatus { name: "pending-server", status: "pending" }
+}
+
+test "types: test_mcp_server_status_failed_with_error" {
+    let status = McpServerStatus.from_json(value(r#"{"name":"broken-server","status":"failed","error":"Connection refused"}"#)?)
+    assert status.status == "failed"
+    assert status.error == .Some("Connection refused")
+}
+
+test "types: test_mcp_server_status_config_claudeai_proxy" {
+    let status = McpServerStatus.from_json(value(r#"{"name":"proxy-server","status":"needs-auth","config":{"type":"claudeai-proxy","url":"https://claude.ai/proxy","id":"proxy-abc"}}"#)?)
+    assert status.config is .Some(config) && json_str_field(config, "type") == .Some("claudeai-proxy") && json_str_field(config, "id") == .Some("proxy-abc")
+}
+
+priv fn test_agent() -> AgentDefinition { AgentDefinition { description: "test", prompt: "p" } }
+
+test "types: test_minimal_definition_omits_unset_fields" {
+    let agent = AgentDefinition { description: "test", prompt: "You are a test" }
+    assert same_json(agent.to_json(), r#"{"description":"test","prompt":"You are a test"}"#)?
+}
+
+test "types: test_skills_and_memory_serialize_with_cli_keys" {
+    let agent = AgentDefinition { skills: .Some(["skill-a", "skill-b"]), memory: .Some(.Project), ..test_agent() }
+    assert same_json(agent.to_json(), r#"{"description":"test","prompt":"p","skills":["skill-a","skill-b"],"memory":"project"}"#)?
+}
+
+test "types: test_mcp_servers_serializes_as_camelcase" {
+    let agent = AgentDefinition {
+        mcp_servers: .Some([json_str("slack"), value(r#"{"local":{"command":"python","args":["server.py"]}}"#)?]),
+        ..test_agent()
+    }
+    let payload = agent.to_json()
+    assert payload.get_view("mcp_servers").is_none()
+    assert dig(payload, "mcpServers.0") == json_str("slack")
+    assert dig(payload, "mcpServers.1.local.command") == json_str("python")
+}
+
+test "types: test_disallowed_tools_and_max_turns_serialize_as_camelcase" {
+    let agent = AgentDefinition { disallowed_tools: .Some(["Bash", "Write"]), max_turns: .Some(10), ..test_agent() }
+    assert same_json(agent.to_json(), r#"{"description":"test","prompt":"p","disallowedTools":["Bash","Write"],"maxTurns":10}"#)?
+}
+
+test "types: test_initial_prompt_serializes_as_camelcase" {
+    let agent = AgentDefinition { initial_prompt: .Some("/review-pr 123"), ..test_agent() }
+    assert same_json(agent.to_json(), r#"{"description":"test","prompt":"p","initialPrompt":"/review-pr 123"}"#)?
+}
+
+test "types: test_model_accepts_full_model_id" {
+    let agent = AgentDefinition { model: .Some("claude-opus-4-5"), ..test_agent() }
+    assert json_str_field(agent.to_json(), "model") == .Some("claude-opus-4-5")
+}
+
+test "types: test_background_serializes_correctly" {
+    let agent = AgentDefinition { background: .Some(true), ..test_agent() }
+    assert json_bool_field(agent.to_json(), "background") == .Some(true)
+}
+
+test "types: test_effort_accepts_named_level" {
+    let agent = AgentDefinition { effort: .Some(.Level(.High)), ..test_agent() }
+    assert json_str_field(agent.to_json(), "effort") == .Some("high")
+}
+
+test "types: test_effort_accepts_xhigh_level" {
+    let agent = AgentDefinition { effort: .Some(.Level(.Xhigh)), ..test_agent() }
+    assert json_str_field(agent.to_json(), "effort") == .Some("xhigh")
+}
+
+test "types: test_effort_accepts_integer" {
+    let agent = AgentDefinition { effort: .Some(.Tokens(32000)), ..test_agent() }
+    assert json_i64_field(agent.to_json(), "effort") == .Some(32000)
+}
+
+test "types: test_permission_mode_serializes_as_camelcase" {
+    let agent = AgentDefinition { permission_mode: .Some(.BypassPermissions), ..test_agent() }
+    assert same_json(agent.to_json(), r#"{"description":"test","prompt":"p","permissionMode":"bypassPermissions"}"#)?
+}
+
+test "types: test_new_fields_omitted_when_none" {
+    assert json_keys(test_agent().to_json()) == ["description", "prompt"]
+}
+
+test "types: test_mcp_status_response_wraps_servers" {
+    let response = r#"{"mcpServers":[{"name":"a","status":"connected"},{"name":"b","status":"disabled"}]}"#
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Callbacks.Silent, KeptNotes, SessionStore.Memory, ScriptedCli([.Await("mcp_status"), answered(response)], answer_text("{}")) } {
+        with_client(Options {}) { mut client => {
+            assert client.mcp_status()? == [McpServerStatus { name: "a", status: "connected" }, McpServerStatus { name: "b", status: "disabled" }]
+        } }?
+    }
+}

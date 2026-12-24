@@ -1,0 +1,806 @@
+namespace claude_agents
+
+priv const NEWER_ID: str = "660e8400-e29b-41d4-a716-446655440000"
+
+/// The file system behind it, which notes each folder made to resume a session, and each attempt to
+/// remove one. The first `busy` attempts fail, as when a scanner holds a file open.
+priv layer ResumeFolders(busy: u64): std.sys.Fs needs { std.sys.Fs, Notes } {
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } {
+        std.sys.Fs.create_dir_mode(path, mode)?
+        if path.contains("claude-resume-") { Notes.note("made $path") }
+    }
+    fn remove_tree(path: str) fails { std.sys.IoError } {
+        if path.contains("claude-resume-") {
+            let earlier = noted("removing").len()
+            Notes.note("removing $path")
+            if earlier < busy { fail std.sys.io(.Denied, path) }
+        }
+        std.sys.Fs.remove_tree(path)?
+    }
+    ..
+}
+
+/// What follows `label` in the notes that start with it.
+priv fn noted(label: str) -> Vec<str> needs { Notes } { [n[label.len()..n.len()].trim() for n in Notes.notes() if n.starts_with(label)] }
+
+/// Whether a folder was made to resume from, and none is left.
+priv fn made_and_removed() -> bool needs { Notes, std.sys.Fs } {
+    let folders = noted("made")
+    for folder in folders { if is_folder(folder) { return false } }
+    !folders.is_empty()
+}
+
+/// How the store behaves in one operation.
+@derive(Eq)
+priv enum StoreAnswer {
+    AsKept
+    /// It takes an hour, unless it is called off.
+    Hangs
+    Fails(str)
+}
+
+priv struct StoreFaults { load: StoreAnswer = .AsKept, list: StoreAnswer = .AsKept, subkeys: StoreAnswer = .AsKept }
+
+/// The store behind it, but some operations hang or fail. It notes `asked load` and so on.
+priv layer FaultyStore(move faults: StoreFaults): SessionStore needs { SessionStore, Notes, std.tasks.Tasks } {
+    fn append(key: SessionKey, entries: Vec<std.json.Value>) fails { SessionStore.Error } { SessionStore.append(key, entries)? }
+    fn load(key: SessionKey) -> Option<Vec<std.json.Value>> fails { SessionStore.Error } {
+        answer_as("load", faults.load)?
+        SessionStore.load(key)?
+    }
+    fn list_sessions(project_key: str) -> Vec<StoredSession> fails { SessionStore.Error } {
+        answer_as("list_sessions", faults.list)?
+        SessionStore.list_sessions(project_key)?
+    }
+    fn list_subkeys(key: SessionKey) -> Vec<str> fails { SessionStore.Error } {
+        answer_as("list_subkeys", faults.subkeys)?
+        SessionStore.list_subkeys(key)?
+    }
+}
+
+priv fn answer_as(asked: str, answer: StoreAnswer) needs { Notes, std.tasks.Tasks } fails { SessionStore.Error } {
+    Notes.note("asked $asked")
+    match answer {
+        .AsKept => {},
+        .Hangs => { if (try std.tasks.sleep(std.time.seconds(3_600))).is_err() { fail .Failed { message: "called off" } } },
+        .Fails(why) => fail .Failed { message: why.clone() },
+    }
+}
+
+/// Everything a session needs to be resumed, in a temporary home.
+priv struct ResumeCase { home: Home, path: str, project: str, environment: Map<str, str> }
+
+priv fn resume_case(home: Home) -> ResumeCase needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "${home.folder}/project"
+    std.sys.Fs.make_dir_all(path)?
+    std.sys.Fs.make_dir_all("${home.folder}/tmp")?
+    ResumeCase { home: home.clone(), path: path.clone(), project: project_key(.Some(path)), environment: str_map([("HOME", home.folder.clone()), ("TMPDIR", "${home.folder}/tmp")]) }
+}
+
+priv fn ResumeCase.key(c: ResumeCase, id: str = IMPORTED, subpath: Option<str> = .None) -> SessionKey { SessionKey { project_key: c.project.clone(), session_id: id.clone(), subpath: subpath.clone() } }
+
+/// Keeps a session with one entry in the store.
+priv fn ResumeCase.store(c: ResumeCase, id: str = IMPORTED, entry: str = "{\"type\":\"user\",\"uuid\":\"u1\"}") needs { SessionStore } fails { SessionStore.Error } { SessionStore.append(c.key(id), objects_in(entry))? }
+
+/// Puts a file in the user's `.claude` folder.
+priv fn ResumeCase.user_file(c: ResumeCase, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.write_text("${c.home.folder}/.claude/$name", text)? }
+
+priv fn ResumeCase.resuming(c: ResumeCase, env: Map<str, str> = Map.new()) -> Options { Options { cwd: .Some(c.path.clone()), session_store: true, resume: .Some(IMPORTED.clone()), env: env.clone() } }
+
+priv fn ResumeCase.continuing(c: ResumeCase) -> Options { Options { cwd: .Some(c.path.clone()), session_store: true, continue_conversation: true } }
+
+priv fn ResumeCase.write(c: ResumeCase, options: Options) -> Option<ResumedSession> needs { SessionStore, SavedLogin, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Error } { write_resumed_session(options, c.environment)? }
+
+/// The folder the stored session was written to.
+priv fn ResumeCase.written(c: ResumeCase, env: Map<str, str> = Map.new()) -> str needs { SessionStore, SavedLogin, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Error, SessionStore.Error } {
+    c.store()?
+    if c.write(c.resuming(env))? is .Some(r) { r.config_dir.clone() } else { fail Error.Failed { message: "nothing was written" } }
+}
+
+/// A temporary home with a store, where no login and no real configuration can be reached.
+priv layer ResumeHost = { IsolatedStore, std.Log.Null, SavedLogin.Off, KeptNotes }
+
+test "session_resume: test_no_store" {
+    provide { ResumeHost } { with_home { home =>
+        let c = resume_case(home)?
+        c.store()?
+        assert c.write(Options { session_store: false, ..c.resuming() })?.is_none()
+    }? }
+}
+
+test "session_resume: test_no_resume_or_continue" {
+    provide { ResumeHost } { with_home { home =>
+        let c = resume_case(home)?
+        c.store()?
+        assert c.write(Options { resume: .None, ..c.resuming() })?.is_none()
+    }? }
+}
+
+test "session_resume: test_non_uuid_session_id" {
+    provide { ResumeHost } { with_home { home =>
+        let c = resume_case(home)?
+        c.store("../../etc/passwd")?
+        assert c.write(Options { resume: .Some("../../etc/passwd"), ..c.resuming() })?.is_none()
+    }? }
+}
+
+test "session_resume: test_load_returns_none" {
+    provide { ResumeHost } { with_home { home =>
+        let c = resume_case(home)?
+        assert c.write(c.resuming())?.is_none()
+    }? }
+}
+
+test "session_resume: test_load_returns_empty" {
+    provide { ResumeHost } { with_home { home =>
+        let c = resume_case(home)?
+        SessionStore.append(c.key(), [])?
+        assert SessionStore.load(c.key())? == .Some([])
+        assert c.write(c.resuming())?.is_none()
+    }? }
+}
+
+test "session_resume: test_continue_with_empty_list_sessions" {
+    provide { ResumeHost } { with_home { home =>
+        let c = resume_case(home)?
+        assert c.write(c.continuing())?.is_none()
+    }? }
+}
+
+test "session_resume: test_resume_writes_jsonl_and_cleanup_removes_dir" {
+    provide { ResumeHost } { with_home { home =>
+        let c = resume_case(home)?
+        let entries = objects_in("{\"type\":\"user\",\"uuid\":\"u1\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n{\"type\":\"assistant\",\"uuid\":\"a1\"}")
+        SessionStore.append(c.key(), entries)?
+        let .Some(r) = c.write(c.resuming())? else { assert false }
+        assert r.session_id == IMPORTED
+        assert is_folder(r.config_dir)
+        assert entries_in("${r.config_dir}/projects/${c.project}/$IMPORTED.jsonl")? == entries
+        assert lines_in("${r.config_dir}/projects/${c.project}/$IMPORTED.jsonl")?.len() == 2
+        remove_config_dir(r.config_dir)
+        assert !std.sys.Fs.exists(r.config_dir)?
+    }? }
+}
+
+test "session_resume: test_credentials_redacted" {
+    provide { ResumeHost } { with_home { home =>
+        let c = resume_case(home)?
+        c.user_file(".credentials.json", "{\"claudeAiOauth\": {\"accessToken\": \"at\", \"refreshToken\": \"SECRET\"}}")?
+        std.sys.write_text("${home.folder}/.claude.json", "{\"theme\":\"dark\"}")?
+        let folder = c.written()?
+        let login = std.sys.Fs.read_text("$folder/.credentials.json")?
+        assert same_json(value(login)?, "{\"claudeAiOauth\": {\"accessToken\": \"at\"}}")?
+        assert std.sys.Fs.read_text("$folder/.claude.json")? == "{\"theme\":\"dark\"}"
+        assert std.sys.Fs.stat("$folder/.credentials.json")?.mode & 0o777 == 0o600
+    }? }
+}
+
+test "session_resume: test_credentials_from_caller_config_dir_env" {
+    provide { ResumeHost } { with_home { home =>
+        let c = resume_case(home)?
+        c.user_file(".credentials.json", "{\"claudeAiOauth\": {\"accessToken\": \"default\"}}")?
+        std.sys.Fs.make_dir_all("${home.folder}/custom")?
+        std.sys.write_text("${home.folder}/custom/.credentials.json", "{\"claudeAiOauth\": {\"accessToken\": \"fromenv\"}}")?
+        let folder = c.written(str_map([("CLAUDE_CONFIG_DIR", "${home.folder}/custom")]))?
+        assert same_json(value(std.sys.Fs.read_text("$folder/.credentials.json")?)?, "{\"claudeAiOauth\": {\"accessToken\": \"fromenv\"}}")?
+    }? }
+}
+
+/// A Keychain that holds this login for `sam`.
+priv layer Keychain(move login: str): SavedLogin { fn credentials(user: str) -> Option<str> { if user == "sam" { .Some(login.clone()) } else { .None } } }
+
+priv const KEYCHAIN_LOGIN: str = "{\"claudeAiOauth\": {\"accessToken\": \"kc\", \"refreshToken\": \"SECRET\"}}"
+
+test "session_resume: test_credentials_from_keychain_fallback" {
+    provide { ResumeHost } { with_home { home =>
+        let c = resume_case(home)?
+        c.environment.insert("USER", "sam")
+        provide { Keychain(KEYCHAIN_LOGIN.clone()) } {
+            let folder = c.written()?
+            assert same_json(value(std.sys.Fs.read_text("$folder/.credentials.json")?)?, "{\"claudeAiOauth\": {\"accessToken\": \"kc\"}}")?
+        }
+    }? }
+}
+
+test "the Keychain isn't asked when a variable or another folder gives the login" {
+    provide { ResumeHost } { with_home { home =>
+        for (name, value) in [("ANTHROPIC_API_KEY", "key"), ("CLAUDE_CODE_OAUTH_TOKEN", "token"), ("CLAUDE_CONFIG_DIR", "/nowhere")] {
+            for ambient in [false, true] {
+                let c = resume_case(home)?
+                c.environment.insert("USER", "sam")
+                if ambient { c.environment.insert(name.clone(), value.clone()) }
+                provide { Keychain(KEYCHAIN_LOGIN.clone()) } {
+                    let folder = c.written(if ambient { Map.new() } else { str_map([(name.clone(), value.clone())]) })?
+                    assert !std.sys.Fs.exists("$folder/.credentials.json")?
+                }
+            }
+        }
+    }? }
+}
+
+/// A computer where `security` knows this login. It notes what it was asked.
+priv layer FakeSecurity(code: u8, move login: str): std.sys.Process needs { Notes } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        Notes.note("ran ${cmd.program} ${std.text.join(cmd.args, " ")}")
+        std.sys.Output { status: .Code { code }, stdout: login.clone(), stderr: "" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "" }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } {}
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+test "the Keychain is read with the security program" {
+    provide { KeptNotes } {
+        provide { FakeSecurity(0, "$KEYCHAIN_LOGIN\n") } { assert keychain_login("sam") == .Some(KEYCHAIN_LOGIN.clone()) }
+        assert Notes.notes() == ["ran security find-generic-password -a sam -w -s Claude Code-credentials"]
+        provide { FakeSecurity(44, "") } { assert keychain_login("sam").is_none() }
+        provide { FakeSecurity(0, "\n") } { assert keychain_login("sam").is_none() }
+    }
+}
+
+test "session_resume: test_user_settings_materialized" {
+    provide { ResumeHost } { with_home { home =>
+        let c = resume_case(home)?
+        let settings = "{\"apiKeyHelper\": \"/bin/print-key\", \"env\": {\"FOO\": \"bar\"}}"
+        c.user_file("settings.json", settings)?
+        c.user_file("cowork_settings.json", settings)?
+        std.sys.write_text("${home.folder}/.claude.json", "{\"theme\":\"dark\"}")?
+        let folder = c.written()?
+        assert std.sys.Fs.read_text("$folder/settings.json")? == settings
+        assert std.sys.Fs.read_text("$folder/cowork_settings.json")? == settings
+        assert std.sys.Fs.stat(folder)?.mode & 0o777 == 0o700
+        for name in ["settings.json", "cowork_settings.json", ".claude.json"] { assert std.sys.Fs.stat("$folder/$name")?.mode & 0o777 == 0o600 }
+    }? }
+}
+
+test "session_resume: test_fifo_seed_file_is_skipped_not_read" {
+    provide { ResumeHost } { with_home { home =>
+        let c = resume_case(home)?
+        let command = std.sys.command("/usr/bin/mkfifo")
+        std.sys.arg(mut command, "${home.folder}/.claude/settings.json")
+        assert std.sys.run_bytes(command, 0)?.status is .Code { code: 0 }
+        let folder = c.written()?
+        assert !std.sys.Fs.exists("$folder/settings.json")?
+    }? }
+}
+
+test "session_resume: test_user_settings_from_caller_config_dir_env" {
+    for ambient in [false, true] {
+        provide { ResumeHost } { with_home { home =>
+            let c = resume_case(home)?
+            let custom = "${home.folder}/custom"
+            std.sys.Fs.make_dir_all(custom)?
+            std.sys.write_text("$custom/settings.json", "{\"apiKeyHelper\":\"/from/env\"}")?
+            c.user_file("settings.json", "{\"x\":1}")?
+            if ambient { c.environment.insert("CLAUDE_CONFIG_DIR", custom.clone()) }
+            let folder = c.written(if ambient { Map.new() } else { str_map([("CLAUDE_CONFIG_DIR", custom)]) })?
+            assert std.sys.Fs.read_text("$folder/settings.json")? == "{\"apiKeyHelper\":\"/from/env\"}"
+        }? }
+    }
+}
+
+test "session_resume: test_absent_user_settings_writes_nothing" {
+    provide { ResumeHost } { with_home { home =>
+        let folder = resume_case(home)?.written()?
+        assert names_in(folder) == ["projects"]
+    }? }
+}
+
+test "session_resume: test_user_settings_strips_plugins_and_config_dir_env" {
+    provide { ResumeHost } { with_home { home =>
+        let c = resume_case(home)?
+        let original = r#"{"apiKeyHelper":"/bin/print-key","enabledPlugins":{"p@m":true},"extraKnownMarketplaces":{"m":{"source":"github","repo":"o/r"}},"env":{"CLAUDE_CONFIG_DIR":"/elsewhere","KEEP":"1"},"permissions":{"allow":["Bash(ls)"]}}"#
+        for name in ["settings.json", "cowork_settings.json"] { c.user_file(name, "\u{feff}$original")? }
+        let folder = c.written()?
+        for name in ["settings.json", "cowork_settings.json"] {
+            assert same_json(value(std.sys.Fs.read_text("$folder/$name")?)?, r#"{"apiKeyHelper":"/bin/print-key","env":{"KEEP":"1"},"permissions":{"allow":["Bash(ls)"]}}"#)?
+        }
+    }? }
+}
+
+test "session_resume: test_malformed_user_settings_copied_through" {
+    provide { ResumeHost } { with_home { home =>
+        let c = resume_case(home)?
+        c.user_file("settings.json", "{not json")?
+        c.user_file("cowork_settings.json", "{\"env\": \"nope\", \"a\": 1}")?
+        std.sys.write_text("${home.folder}/.claude.json", "[1, 2]")?
+        let folder = c.written()?
+        assert std.sys.Fs.read_text("$folder/settings.json")? == "{not json"
+        assert std.sys.Fs.read_text("$folder/cowork_settings.json")? == "{\"env\": \"nope\", \"a\": 1}"
+        assert std.sys.Fs.read_text("$folder/.claude.json")? == "[1, 2]"
+    }? }
+}
+
+test "session_resume: test_overflow_float_in_settings_falls_back_to_original_bytes" {
+    provide { ResumeHost } { with_home { home =>
+        let c = resume_case(home)?
+        c.user_file("settings.json", "{\"enabledPlugins\": {\"p@m\": true}, \"threshold\": 1e999}")?
+        let folder = c.written()?
+        // A JSON value keeps its number as written, so nothing has to be given up here.
+        assert std.sys.Fs.read_text("$folder/settings.json")? == "{\"threshold\":1e999}"
+    }? }
+}
+
+test "session_resume: test_unreadable_seed_files_do_not_abort_resume" {
+    provide { ResumeHost } { with_home { home =>
+        let c = resume_case(home)?
+        for file in [".claude/settings.json", ".claude/.credentials.json", ".claude.json"] { std.sys.Fs.make_dir_all("${home.folder}/$file")? }
+        provide { TestLog } {
+            let folder = c.written()?
+            assert names_in(folder) == ["projects"]
+            assert is_file("$folder/projects/${c.project}/$IMPORTED.jsonl")
+            assert warnings().len() == 3
+            for line in warnings() { assert line.contains("resume: skipping") && line.contains("not a regular file") }
+        }
+    }? }
+}
+
+test "session_resume: test_continue_picks_most_recent" {
+    provide { ResumeHost } { with_home { home =>
+        let c = resume_case(home)?
+        c.store(IMPORTED)?
+        c.store(NEWER_ID)?
+        assert c.write(c.continuing())? is .Some(r) && r.session_id == NEWER_ID
+    }? }
+}
+
+test "session_resume: test_continue_skips_sidechain_sessions" {
+    provide { ResumeHost } { with_home { home =>
+        let c = resume_case(home)?
+        c.store(IMPORTED)?
+        c.store(NEWER_ID, "{\"type\":\"user\",\"uuid\":\"sc\",\"isSidechain\":true}")?
+        assert c.write(c.continuing())? is .Some(r) && r.session_id == IMPORTED
+    }? }
+}
+
+test "session_resume: test_continue_returns_none_when_only_sidechains" {
+    provide { ResumeHost } { with_home { home =>
+        let c = resume_case(home)?
+        c.store(IMPORTED, "{\"type\":\"user\",\"isSidechain\":true}")?
+        assert c.write(c.continuing())?.is_none()
+    }? }
+}
+
+test "session_resume: test_continue_tie_break_is_deterministic" {
+    provide { ResumeHost } { with_home { home =>
+        let c = resume_case(home)?
+        c.store(IMPORTED)?
+        c.store(NEWER_ID)?
+        provide { WatchedStore(StoreRules { modified: .Some(5_000) }) } {
+            assert [s.modified for s in SessionStore.list_sessions(c.project)?] == [5_000, 5_000]
+            for _ in 0..2 { assert c.write(c.continuing())? is .Some(r) && r.session_id == IMPORTED }
+        }
+    }? }
+}
+
+test "session_resume: test_write_jsonl_round_trip" {
+    provide { ResumeHost } { with_home { home =>
+        let reference = ""
+        for i in 0..100 {
+            let kind = if i % 2 == 0 { "user" } else { "assistant" }
+            reference.push("{\"type\":\"$kind\",\"uuid\":\"uuid-$i\",\"message\":{\"role\":\"user\",\"content\":\"line $i \\\"q\\\" \\n nl\"},\"nested\":{\"a\":[$i,${i + 1}],\"b\":null}}\n")
+        }
+        let entries = objects_in(reference)
+        assert entries.len() == 100
+        write_entries("${home.folder}/new/stream.jsonl", entries)?
+        assert std.sys.Fs.read_text("${home.folder}/new/stream.jsonl")? == reference
+        assert entries_in("${home.folder}/new/stream.jsonl")? == entries
+    }? }
+}
+
+test "session_resume: test_subagent_jsonl_and_meta_json" {
+    provide { ResumeHost } { with_home { home =>
+        let c = resume_case(home)?
+        SessionStore.append(c.key(IMPORTED, .Some("subagents/agent-abc")), objects_in("{\"type\":\"user\",\"uuid\":\"su1\"}\n{\"type\":\"assistant\",\"uuid\":\"sa1\"}\n{\"type\":\"agent_metadata\",\"agentType\":\"general\",\"ver\":1}"))?
+        let folder = c.written()?
+        let agents = "$folder/projects/${c.project}/$IMPORTED/subagents"
+        assert entries_in("$agents/agent-abc.jsonl")? == objects_in("{\"type\":\"user\",\"uuid\":\"su1\"}\n{\"type\":\"assistant\",\"uuid\":\"sa1\"}")
+        assert same_json(value(std.sys.Fs.read_text("$agents/agent-abc.meta.json")?)?, "{\"agentType\":\"general\",\"ver\":1}")?
+        assert std.sys.Fs.stat("$agents/agent-abc.meta.json")?.mode & 0o777 == 0o600
+    }? }
+}
+
+/// A store that names these transcripts of subagents. It notes each one that is loaded.
+priv layer NamingStore(move subpaths: Vec<str>): SessionStore needs { Notes } {
+    fn append(_key: SessionKey, _entries: Vec<std.json.Value>) fails { SessionStore.Error } {}
+    fn load(key: SessionKey) -> Option<Vec<std.json.Value>> fails { SessionStore.Error } {
+        let of = key.subpath ?? "main"
+        Notes.note("loaded $of")
+        .Some([noted_entry("user", of)])
+    }
+    fn list_subkeys(_key: SessionKey) -> Vec<str> fails { SessionStore.Error } { subpaths.clone() }
+}
+
+test "session_resume: test_traversal_guards" {
+    provide { ResumeHost } { with_home { home =>
+        let c = resume_case(home)?
+        let unsafe_ones: Vec<str> = ["", ".", "./", "a/.", "subagents/.", "/etc/passwd", "../escape", "a/../b", "C:escape", "C:\\abs", "subagents/agent\0x"]
+        let named = unsafe_ones.clone()
+        named.push("subagents/agent-ok")
+        provide { TestLog, NamingStore(move named) } {
+            let .Some(r) = c.write(c.resuming())? else { assert false }
+            assert noted("loaded") == ["main", "subagents/agent-ok"]
+            let project = "${r.config_dir}/projects/${c.project}"
+            assert is_file("$project/$IMPORTED/subagents/agent-ok.jsonl")
+            assert entries_in("$project/$IMPORTED.jsonl")? == [noted_entry("user", "main")]
+            // Nothing else was written, in the folder or beside it.
+            assert names_in(project) == [IMPORTED.clone(), "$IMPORTED.jsonl"]
+            assert names_in("$project/$IMPORTED") == ["subagents"]
+            assert names_in("$project/$IMPORTED/subagents") == ["agent-ok.jsonl"]
+            assert names_in("${home.folder}/tmp").len() == 1
+            assert warnings().len() == unsafe_ones.len()
+        }
+    }? }
+}
+
+test "session_resume: test_store_without_list_subkeys_skips_subagents" {
+    provide { ResumeHost } { with_home { home =>
+        let c = resume_case(home)?
+        provide { MinimalStore } {
+            let folder = c.written()?
+            assert names_in("$folder/projects/${c.project}") == ["$IMPORTED.jsonl"]
+        }
+    }? }
+}
+
+test "session_resume: test_load_timeout_raises" {
+    provide { ResumeHost } { with_home { home =>
+        let c = resume_case(home)?
+        provide { FaultyStore(StoreFaults { load: .Hangs }) } {
+            let written = try c.write(Options { load_timeout_ms: 50, ..c.resuming() })
+            assert text_of_failure(written) == "SessionStore.load() for session $IMPORTED timed out after 50ms during resume materialization"
+        }
+    }? }
+}
+
+test "session_resume: test_list_sessions_timeout_on_continue_path" {
+    provide { ResumeHost } { with_home { home =>
+        let c = resume_case(home)?
+        provide { FaultyStore(StoreFaults { list: .Hangs }) } {
+            let written = try c.write(Options { load_timeout_ms: 50, ..c.continuing() })
+            assert text_of_failure(written) == "SessionStore.list_sessions() timed out after 50ms during resume materialization"
+        }
+    }? }
+}
+
+test "session_resume: test_list_subkeys_timeout_raises_and_cleans_temp_dir" {
+    provide { ResumeHost } { with_home { home =>
+        let c = resume_case(home)?
+        c.store()?
+        provide { ResumeFolders(0), FaultyStore(StoreFaults { subkeys: .Hangs }) } {
+            let written = try c.write(Options { load_timeout_ms: 50, ..c.resuming() })
+            assert text_of_failure(written) == "SessionStore.list_subkeys() for session $IMPORTED timed out after 50ms during resume materialization"
+            assert made_and_removed()
+        }
+    }? }
+}
+
+/// Cancels the scope once a note is there.
+priv fn cancel_on_note(note: str, target: std.tasks.CancelToken) needs { Notes, std.tasks.Tasks } {
+    while !Notes.notes().contains(note) { if (try std.tasks.sleep(std.time.millis(1))).is_err() { break } }
+    target.cancel()
+}
+
+test "session_resume: test_cancelled_after_mkdtemp_cleans_temp_dir" {
+    provide { ResumeHost } { with_home { home =>
+        let c = resume_case(home)?
+        c.store()?
+        provide { ResumeFolders(0), FaultyStore(StoreFaults { subkeys: .Hangs }) } {
+            let failed = false
+            scope {
+                let here = std.tasks.scope_token()
+                let canceller: std.tasks.Task<(), std.tasks.NoError> = fork { cancel_on_note("asked list_subkeys", here) }
+                let written = try c.write(c.resuming())
+                failed = text_of_failure(written).contains("cancelled")
+                let _ = std.tasks.Task.join(move canceller)
+            }
+            assert failed
+            assert made_and_removed()
+        }
+    }? }
+}
+
+test "session_resume: test_load_exception_wrapped" {
+    provide { ResumeHost } { with_home { home =>
+        let c = resume_case(home)?
+        provide { FaultyStore(StoreFaults { load: .Fails("network down") }) } {
+            let written = try c.write(c.resuming())
+            assert text_of_failure(written) == "SessionStore.load() for session $IMPORTED failed during resume materialization: network down"
+        }
+    }? }
+}
+
+test "session_resume: test_failure_after_mkdir_cleans_temp_dir" {
+    provide { ResumeHost } { with_home { home =>
+        let c = resume_case(home)?
+        c.store()?
+        provide { ResumeFolders(0), FaultyStore(StoreFaults { subkeys: .Fails("boom") }) } {
+            let written = try c.write(c.resuming())
+            assert text_of_failure(written).contains("boom")
+            assert made_and_removed()
+        }
+    }? }
+}
+
+test "session_resume: test_cleanup_retries_on_transient_os_error" {
+    provide { ResumeHost } { with_home { home =>
+        let c = resume_case(home)?
+        provide { ResumeFolders(2) } {
+            let folder = c.written()?
+            remove_config_dir(folder)
+            assert made_and_removed()
+            assert noted("removing").len() == 3
+        }
+    }? }
+}
+
+test "session_resume: test_failure_path_retries_rmtree" {
+    provide { ResumeHost } { with_home { home =>
+        let c = resume_case(home)?
+        c.store()?
+        provide { ResumeFolders(2), FaultyStore(StoreFaults { subkeys: .Fails("boom") }) } {
+            assert text_of_failure(try c.write(c.resuming())).contains("boom")
+            assert made_and_removed()
+            assert noted("removing").len() == 3
+        }
+    }? }
+}
+
+test "a folder that can't be removed is reported" {
+    provide { ResumeHost } { with_home { home =>
+        let c = resume_case(home)?
+        provide { ResumeFolders(99), TestLog } {
+            let folder = c.written()?
+            remove_config_dir(folder)
+            assert noted("removing").len() == 5
+            assert warnings().len() == 1 && warnings()[0].contains(folder)
+        }
+    }? }
+}
+
+test "session_resume: test_secure_storage_dir_points_at_caller_config_dir" {
+    let config = "CLAUDE_CONFIG_DIR"
+    let login = "CLAUDE_SECURESTORAGE_CONFIG_DIR"
+    let resumed = ResumedSession { config_dir: "/tmp/made", session_id: IMPORTED.clone() }
+    let cases: Vec<(Map<str, str>, Map<str, str>, Option<str>)> = [
+        (Map.new(), Map.new(), .Some("")),
+        (Map.new(), str_map([(config.clone(), "/proc")]), .Some("/proc")),
+        (str_map([(config.clone(), "/opt")]), str_map([(config.clone(), "/proc")]), .Some("/opt")),
+        (str_map([(config.clone(), "/opt"), (login.clone(), "")]), Map.new(), .Some("")),
+        (str_map([(config.clone(), "/opt")]), str_map([(login.clone(), "/proc")]), .Some("/opt")),
+        (str_map([(config.clone(), "")]), str_map([(login.clone(), "/proc")]), .Some("")),
+        (str_map([(login.clone(), "/opt")]), str_map([(login.clone(), "/proc")]), .Some("/opt")),
+        (Map.new(), str_map([(login.clone(), "/proc")]), .None),
+        (Map.new(), str_map([(login.clone(), "")]), .None),
+        (Map.new(), str_map([(config.clone(), "/opt"), (login.clone(), "/proc")]), .None),
+    ]
+    for (own, ambient, expected) in cases {
+        let env = ResumedSession.options_for(resumed, Options { env: own.clone() }, ambient).env
+        assert env.lookup(config) == .Some("/tmp/made")
+        assert env.lookup(login) == expected
+    }
+}
+
+/// A CLI that writes down how it was started, and what its configuration folder holds at its end. It
+/// answers every request, or refuses the first with `refusal`.
+priv fn recording_cli(folder: str, refusal: str = "") -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let script = r#"
+printf '%s\n' "$@" > "$D/arguments"
+printf '%s' "${CLAUDE_CONFIG_DIR-none}" > "$D/config_dir"
+trap 'ls "$CLAUDE_CONFIG_DIR" > "$D/at_end" 2>&1' EXIT
+while read -r line; do
+    case "$line" in
+    *'"type":"control_request"'*)
+        id=$(printf '%s' "$line" | sed 's/.*"request_id":"\([^"]*\)".*/\1/')
+        if [ -n "REFUSAL" ]; then
+            echo '{"type":"control_response","response":{"subtype":"error","request_id":"'"$id"'","error":"REFUSAL"}}'
+        else
+            echo '{"type":"control_response","response":{"subtype":"success","request_id":"'"$id"'","response":{}}}'
+        fi
+        ;;
+    *'"type":"user"'*)
+        echo '{"type":"transcript_mirror","filePath":"'"$CLAUDE_CONFIG_DIR"'/projects/PROJECT/SESSION.jsonl","entries":[{"type":"user","uuid":"new"}]}'
+        echo '{"type":"system","subtype":"init","session_id":"SESSION","claude_code_version":"2.1.300"}'
+        echo 'RESULT'
+        ;;
+    esac
+done
+"#
+    fake_cli(folder, script.replace("REFUSAL", refusal).replace("SESSION", IMPORTED).replace("PROJECT", project_key(.Some("$folder/project"))).replace("RESULT", RESULT))?
+}
+
+/// Runs the body with a CLI in the home folder and a session in the store.
+priv fn ResumeCase.with_cli(c: ResumeCase, options: Options, refusal: str = "") -> Options needs { std.sys.Fs } fails { std.sys.IoError } { Options { cli_path: .Some(recording_cli(c.home.folder, refusal)?), ..options.clone() } }
+
+priv fn cli_env(c: ResumeCase) -> std.sys.EnvMap { only_env([("HOME", c.home.folder.clone()), ("TMPDIR", "${c.home.folder}/tmp")]) }
+
+/// What was there during a resumed session: the CLI's configuration folder, whether that had the
+/// transcript, and what the store had after one more turn.
+priv struct SeenResume { config_dir: str, had_transcript: bool, stored: Vec<std.json.Value> }
+
+/// Takes one more turn in the session.
+priv fn go_on(options: Options, c: ResumeCase) -> SeenResume needs { Transport, Callbacks, SessionStore, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Error, SessionStore.Error, std.sys.IoError, std.Malformed } {
+    with_client(options) { mut client => {
+        let folder = std.sys.Fs.read_text("${c.home.folder}/config_dir")?
+        client.query("go on")?
+        while client.receive()? is .Some(message) { if message is .Result(_) { break } }
+        SeenResume { had_transcript: is_file("$folder/projects/${c.project}/$IMPORTED.jsonl"), config_dir: folder, stored: SessionStore.load(c.key())? ?? [] }
+    } }?
+}
+
+/// Starts a query, reads one message and leaves.
+priv fn first_message(options: Options) -> Option<Message> needs { Transport, Callbacks, SessionStore, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Error } { query("hi", options) { mut run => run.receive()? }? }
+
+test "session_resume: test_connect_passes_config_dir_resume_and_suppresses_continue" {
+    provide { ResumeHost, Callbacks.Silent } { with_home { home =>
+        let c = resume_case(home)?
+        c.store()?
+        let options = c.with_cli(c.continuing())?
+        let env = cli_env(c)
+                provide { ResumeFolders(0), std.sys.Env.Fixed(move env) } { provide { Transport.Subprocess } {
+            let seen = go_on(options, c)?
+            assert seen.config_dir == noted("made")[0]
+            assert seen.had_transcript
+            // The transcript in the temporary folder still belongs to the same session.
+            assert seen.stored == [noted_entry("user", "u1"), noted_entry("user", "new")]
+            let arguments = lines_in("${home.folder}/arguments")?
+            assert arguments.contains("--resume=$IMPORTED")
+            assert !arguments.contains("--resume")
+            assert !arguments.contains("--continue")
+            assert options.continue_conversation && options.resume.is_none() && options.env.is_empty()
+            assert made_and_removed()
+        } }
+    }? }
+}
+
+test "session_resume: test_custom_transport_skips_materialization" {
+    provide { ResumeHost, Callbacks.Silent } { with_home { home =>
+        let c = resume_case(home)?
+        c.store()?
+        let env = cli_env(c)
+        provide { ResumeFolders(0), FaultyStore(StoreFaults {}), std.sys.Env.Fixed(move env) } { provide { ScriptedCli([], answer_text("{}")) } {
+            open_and_leave(c.resuming())?
+            assert !Notes.notes().contains("asked load")
+            assert noted("made").is_empty()
+            assert ScriptControl.options().env.is_empty()
+        } }
+    }? }
+}
+
+test "session_resume: test_query_custom_transport_skips_materialization" {
+    provide { ResumeHost, Callbacks.Silent } { with_home { home =>
+        let c = resume_case(home)?
+        c.store()?
+        let env = cli_env(c)
+        provide { ResumeFolders(0), FaultyStore(StoreFaults {}), std.sys.Env.Fixed(move env) } { provide { Unreachable } {
+            let seen: Vec<Message> = []
+            assert text_of_failure(try read_all("hi", c.resuming(), mut seen)) == "stopped before connecting"
+            assert !Notes.notes().contains("asked load")
+            assert noted("made").is_empty()
+        } }
+    }? }
+}
+
+test "session_resume: test_connect_no_materialization_passthrough" {
+    provide { ResumeHost, Callbacks.Silent } { with_home { home =>
+        let c = resume_case(home)?
+        let options = c.with_cli(Options { session_store: false, ..c.resuming() })?
+        let env = cli_env(c)
+        provide { ResumeFolders(0), std.sys.Env.Fixed(move env) } { provide { Transport.Subprocess } {
+            open_and_leave(options)?
+            assert std.sys.Fs.read_text("${home.folder}/config_dir")? == "none"
+            assert lines_in("${home.folder}/arguments")?.contains("--resume=$IMPORTED")
+            assert noted("made").is_empty()
+        } }
+    }? }
+}
+
+test "session_resume: test_connect_continue_with_nothing_in_store_starts_fresh" {
+    for only_sidechains in [false, true] {
+        provide { ResumeHost, Callbacks.Silent } { with_home { home =>
+            let c = resume_case(home)?
+            if only_sidechains { c.store(NEWER_ID, "{\"type\":\"user\",\"isSidechain\":true}")? }
+            let options = c.with_cli(c.continuing())?
+            let env = cli_env(c)
+            provide { std.sys.Env.Fixed(move env) } { provide { Transport.Subprocess } {
+                open_and_leave(options)?
+                for argument in lines_in("${home.folder}/arguments")? { assert argument != "--continue" && !argument.starts_with("--resume") }
+            } }
+        }? }
+    }
+}
+
+test "session_resume: test_client_connect_failure_removes_temp_dir" {
+    provide { ResumeHost, Callbacks.Silent } { with_home { home =>
+        let c = resume_case(home)?
+        c.store()?
+        provide { ResumeFolders(0) } { provide { Transport.Subprocess } {
+            let missing = Options { cli_path: .Some("${home.folder}/no-cli"), ..c.resuming() }
+            let text = ""
+            match move (try Transport.connect(missing, c.environment)) {
+                .Ok(link) => Transport.close(move link),
+                .Err(e) => { text = e.text() },
+            }
+            assert text.contains("no-cli")
+            assert made_and_removed()
+        } }
+    }? }
+}
+
+test "session_resume: test_client_aenter_failure_removes_temp_dir" {
+    provide { ResumeHost, Callbacks.Silent } { with_home { home =>
+        let c = resume_case(home)?
+        c.store()?
+        let env = cli_env(c)
+        provide { ResumeFolders(0), std.sys.Env.Fixed(move env) } { provide { Transport.Subprocess } {
+            let opened = try open_and_leave(Options { cli_path: .Some("${home.folder}/no-cli"), ..c.resuming() })
+            assert text_of_failure(opened).contains("no-cli")
+            assert made_and_removed()
+        } }
+    }? }
+}
+
+test "session_resume: test_client_initialize_failure_closes_subprocess_before_cleanup" {
+    provide { ResumeHost, Callbacks.Silent } { with_home { home =>
+        let c = resume_case(home)?
+        c.store()?
+        let options = c.with_cli(c.resuming(), "control timeout")?
+        let env = cli_env(c)
+        provide { ResumeFolders(0), std.sys.Env.Fixed(move env) } { provide { Transport.Subprocess } {
+            assert text_of_failure(try open_and_leave(options)).contains("control timeout")
+            // The folder was still there when the CLI ended.
+            assert lines_in("${home.folder}/at_end")? == ["projects"]
+            assert made_and_removed()
+        } }
+    }? }
+}
+
+test "session_resume: test_connect_cancelled_before_spawn_removes_temp_dir" {
+    provide { ResumeHost, Callbacks.Silent } { with_home { home =>
+        let c = resume_case(home)?
+        let options = c.with_cli(c.resuming())?
+        let env = cli_env(c)
+        provide { ResumeFolders(0), FaultyStore(StoreFaults { load: .Hangs }), std.sys.Env.Fixed(move env) } { provide { Transport.Subprocess } {
+            let failed = false
+            scope {
+                let here = std.tasks.scope_token()
+                let canceller: std.tasks.Task<(), std.tasks.NoError> = fork { cancel_on_note("asked load", here) }
+                failed = text_of_failure(try open_and_leave(options)).contains("cancelled")
+                let _ = std.tasks.Task.join(move canceller)
+            }
+            assert failed
+            assert noted("made").is_empty()
+            assert !is_file("${home.folder}/arguments")
+        } }
+    }? }
+}
+
+test "session_resume: test_query_transport_failure_removes_temp_dir" {
+    provide { ResumeHost, Callbacks.Silent } { with_home { home =>
+        let c = resume_case(home)?
+        c.store()?
+        let env = cli_env(c)
+        provide { ResumeFolders(0), std.sys.Env.Fixed(move env) } { provide { Transport.Subprocess } {
+            let seen: Vec<Message> = []
+            let ran = try read_all("hi", Options { cli_path: .Some("${home.folder}/no-cli"), ..c.resuming() }, mut seen)
+            assert text_of_failure(ran).contains("no-cli")
+            assert made_and_removed()
+        } }
+    }? }
+}
+
+test "session_resume: test_query_early_break_closes_transport_before_temp_dir_removed" {
+    provide { ResumeHost, Callbacks.Silent } { with_home { home =>
+        let c = resume_case(home)?
+        c.store()?
+        let options = c.with_cli(c.resuming())?
+        let env = cli_env(c)
+                provide { ResumeFolders(0), std.sys.Env.Fixed(move env) } { provide { Transport.Subprocess } {
+            assert first_message(options)? is .Some(.System(_))
+            assert lines_in("${home.folder}/at_end")? == ["projects"]
+            assert made_and_removed()
+        } }
+    }? }
+}

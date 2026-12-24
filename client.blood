@@ -1,0 +1,598 @@
+namespace claude_agents
+
+/// An open session. `with_client` makes one, and closes it.
+///
+/// It works only while you are inside one of its calls: that is when it reads what the CLI sends and
+/// writes what your callbacks answered. Between calls the CLI waits.
+pub linear struct Client {
+    priv link: Link
+    priv desk: std.sync.Shared<Desk>
+    /// Requests of the CLI that callbacks work on.
+    priv active: Vec<Active>
+    /// The name of each hook, at the number in its id.
+    priv hooks: Vec<str>
+    priv servers: Map<str, McpServerConfig>
+    priv can_use_tool: bool
+    /// Messages that came while the client waited for something else.
+    priv inbox: Vec<std.json.Value>
+    /// Where the messages in `inbox` begin that nobody has read.
+    priv unread: u64
+    priv run: RunState
+    priv prompts: PromptLedger
+    priv counts_prompts: bool
+    priv verbatim_prompts: bool
+    /// What the CLI answered to `initialize`.
+    priv info: std.json.Value
+    priv input: InputState
+    priv requests: u64
+    /// The request the client waits for, and its answer.
+    priv awaited: str
+    priv outcome: Option<Result<std.json.Value, str>>
+    priv mirror: Mirror
+    /// Why the messages ended, until a reader is told.
+    priv failure: Option<Error>
+    priv ended: bool
+}
+
+@derive(Copy, Eq)
+priv enum InputState { Open, ClosesWithRun, Closed }
+
+priv const CONTROL_TIMEOUT_MS: u64 = 60_000
+/// How long to wait for a callback before looking at the CLI's output again.
+priv const CALLBACK_POLL_NS: u64 = 2_000_000
+/// How long closing goes on reading what the CLI has already written.
+priv const LAST_LOOK_NS: u64 = 1_000_000_000
+/// The longest single wait for output, after which a cancelled task notices.
+priv const LONGEST_WAIT_NS: u64 = 1_000_000_000
+/// How long after an idle state a turn that is still owed may take to start.
+priv const IDLE_GRACE_MS: u64 = 5_000
+
+/// The installed Claude Code, the saved login and the repositories of this computer, with stored
+/// transcripts in memory. Provide it next to `std.sys.Host`, a scheduler, a `std.Log` and your
+/// `Callbacks`. With a store of your own, name the other three layers yourself instead.
+pub bundle Local = { Transport.Subprocess, SessionStore.Memory, SavedLogin.System, Worktrees.Git }
+
+/// Starts a session, runs `body` with it and closes it, whatever `body` does. Inside, send prompts
+/// with `Client.query` and read what comes back with `Client.receive_response`.
+///
+/// Fails with what `body` fails with, or with `Error` when the session can't start.
+@inline
+pub fn with_client<R: ?Discard>(options: Options, body: |mut Client| -> R from { body } fails E) -> R needs {
+    Transport, Callbacks, SessionStore, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks
+} fails { Error, E } {
+    let environment = current_environment()
+    let desk = open_desk()
+    defer release_desk(move desk)
+    scope {
+        let worker: std.tasks.Task<(), std.tasks.NoError> = fork { run_desk(desk) }
+        defer join_worker(move worker)
+        defer hang_up(desk)
+        let client = connect(options, environment, options.wait_for_background_agents, desk)?
+        defer Client.close(move client)
+        body(mut client)?
+    }
+}
+
+/// Sends one prompt and runs `body`, which reads the answer with `Client.receive`. Claude gets no
+/// other prompt: the CLI's input closes once the run is over.
+///
+/// ```blood
+/// query("What is 2 + 2?", Options {}) { mut run =>
+///     while run.receive()? is .Some(message) {
+///         if message is .Assistant(m) { std.sys.Stdio.eprintln(m.text()) }
+///     }
+/// }?
+/// ```
+@inline
+pub fn query<R: ?Discard>(prompt: str, options: Options, body: |mut Client| -> R from { body } fails E) -> R needs {
+    Transport, Callbacks, SessionStore, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks
+} fails { Error, E } {
+    let environment = current_environment()
+    let desk = open_desk()
+    defer release_desk(move desk)
+    scope {
+        let worker: std.tasks.Task<(), std.tasks.NoError> = fork { run_desk(desk) }
+        defer join_worker(move worker)
+        defer hang_up(desk)
+        let client = connect(options, environment, false, desk)?
+        defer Client.close(move client)
+        client.send(user_message(prompt, ""))?
+        client.end_input()
+        body(mut client)?
+    }
+}
+
+/// `query` with prompts as the CLI's own `user` messages, which can hold images and other blocks.
+/// Prompts that depend on earlier answers need `with_client`.
+@inline
+pub fn query_messages<R: ?Discard>(messages: Vec<std.json.Value>, options: Options, body: |mut Client| -> R from { body } fails E) -> R needs {
+    Transport, Callbacks, SessionStore, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks
+} fails { Error, E } {
+    let environment = current_environment()
+    let desk = open_desk()
+    defer release_desk(move desk)
+    scope {
+        let worker: std.tasks.Task<(), std.tasks.NoError> = fork { run_desk(desk) }
+        defer join_worker(move worker)
+        defer hang_up(desk)
+        let client = connect(options, environment, false, desk)?
+        defer Client.close(move client)
+        for message in messages { client.send(message)? }
+        client.end_input()
+        body(mut client)?
+    }
+}
+
+/// Lets the tasks behind the desk end.
+priv fn hang_up(desk: std.sync.Shared<Desk>) {
+    desk.with { d => {
+        std.sync.Channel.close(d.knocks)
+        std.sync.Channel.close(d.batches)
+    } }
+}
+
+priv fn join_worker(move t: std.tasks.Task<(), std.tasks.NoError>) needs { std.tasks.Tasks } { let _ = std.tasks.Task.join(move t) }
+
+priv fn connect(options: Options, environment: Map<str, str>, counts_prompts: bool, desk: std.sync.Shared<Desk>) -> Client needs {
+    Transport, SessionStore, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks
+} fails { Error } {
+    check_store_options(options)?
+    let configured = configure_can_use_tool(options)?
+    let client = Client.new(configured, environment, counts_prompts, Transport.connect(configured, environment)?, desk)
+    let opened = try client.initialize(configured, environment)
+    if opened is .Err(e) {
+        Client.close(move client)
+        fail e.clone()
+    }
+    client
+}
+
+priv fn Client.new(options: Options, environment: Map<str, str>, counts_prompts: bool, move link: Link, desk: std.sync.Shared<Desk>) -> Client {
+    let servers: Map<str, McpServerConfig> = Map.new()
+    if options.mcp_servers is .Named(named) {
+        named.for_each({ name, config => if config is .Sdk(_) | .Custom { .. } { servers.insert(name.clone(), config.clone()) } })
+    }
+    let projects = if link.config_dir is .Some(folder) { std.path.join(folder, "projects") } else { mirrored_projects(options, environment) }
+    let serves = !servers.is_empty() || !options.hooks.is_empty() || options.can_use_tool
+    Client {
+        link: move link,
+        desk: desk.share(),
+        active: Vec.new_linear<Active>(),
+        hooks: hook_names(options),
+        servers,
+        can_use_tool: options.can_use_tool,
+        inbox: [],
+        unread: 0,
+        run: RunState.new(serves, counts_prompts, run_end_ceiling_ms(options, environment)),
+        prompts: PromptLedger.new(),
+        counts_prompts,
+        verbatim_prompts: options.verbatim_prompts,
+        info: .Null,
+        input: .Open,
+        requests: 0,
+        awaited: "",
+        outcome: .None,
+        mirror: Mirror { on: options.session_store, projects, queue: MirrorQueue.new(options.session_store_flush) },
+        failure: .None,
+        ended: false,
+    }
+}
+
+/// Servers may take long to start, so this waits longer when `CLAUDE_CODE_STREAM_CLOSE_TIMEOUT`
+/// says so.
+priv fn initialize_timeout_ms(environment: Map<str, str>) -> u64 {
+    let asked = std.num.parse_u64(environment.lookup("CLAUDE_CODE_STREAM_CLOSE_TIMEOUT") ?? "") ?? CONTROL_TIMEOUT_MS
+    if asked > CONTROL_TIMEOUT_MS { asked } else { CONTROL_TIMEOUT_MS }
+}
+
+priv fn Client.initialize(mut c: Client, options: Options, environment: Map<str, str>) needs { Transport, std.Log, std.sys.Clock, std.sys.Random } fails { Error } {
+    let info = c.request(initialize_request(options), initialize_timeout_ms(environment))?
+    check_hooks_block(options, info)?
+    c.info = info
+}
+
+priv fn Client.close(move c: Client) needs { Transport, SessionStore, std.Log, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    c.finish_mirror()
+    let Client { link, desk, active, .. } = move c
+    for a in move active {
+        a.cancel.cancel()
+        close_active(move a)
+    }
+    release_desk(move desk)
+    Transport.close(move link)
+}
+
+/// Sends a prompt. Read the answer with `receive_response`.
+pub fn Client.query(mut c: Client, prompt: str, session_id: str = "default") needs { Transport, std.sys.Random } fails { Error } {
+    c.send(user_message(prompt, session_id))?
+}
+
+/// Sends a `user` message in the CLI's own form, which can hold images and other blocks. It gets the
+/// session id `default` when it names none.
+pub fn Client.query_message(mut c: Client, message: std.json.Value) needs { Transport, std.sys.Random } fails { Error } {
+    c.send(if message.get_view("session_id").is_some() { message.clone() } else { json_with(message, "session_id", json_str("default")) })?
+}
+
+priv fn Client.send(mut c: Client, message: std.json.Value) needs { Transport, std.sys.Random } fails { Error } {
+    let out = if c.verbatim_prompts { json_with(message, "client_composed", json_bool(true)) } else { message.clone() }
+    let is_prompt = json_str_field(out, "type") == .Some("user")
+    let id = json_str_field(out, "uuid") ?? ""
+    if c.counts_prompts && is_prompt && id.is_empty() {
+        id = new_uuid()?
+        out = json_with(out, "uuid", json_str(id))
+    }
+    if c.counts_prompts && is_prompt { PromptLedger.add(mut c.prompts, id) }
+    RunState.on_prompt(mut c.run)
+    Transport.send(mut c.link, out.encode())?
+}
+
+priv fn new_uuid() -> str needs { std.sys.Random } fails { Error } {
+    let made = try std.Uuid.v4()
+    match made {
+        .Ok(id) => id.text(),
+        .Err(_) => fail .Failed { message: "The system gave no random bytes for an id" },
+    }
+}
+
+/// Says that no more prompts come: the CLI's input closes once the run is over. Until then hooks,
+/// permission requests and tools still get their answers.
+pub fn Client.end_input(mut c: Client) needs { Transport } {
+    if c.input != .Open { return }
+    if !c.run.prompted && !RunState.cli_is_busy(c.run, c.info) {
+        // Nothing was sent and nothing runs, so nothing would ever end the wait.
+        c.close_input()
+        return
+    }
+    c.run.waits_without_prompt = !c.run.prompted
+    c.input = .ClosesWithRun
+    c.close_input_if_over()
+}
+
+priv fn Client.close_input_if_over(mut c: Client) needs { Transport } {
+    if c.input == .ClosesWithRun && (c.run.ended || !c.run.serves_requests) { c.close_input() }
+}
+
+priv fn Client.close_input(mut c: Client) needs { Transport } {
+    c.input = .Closed
+    RunState.close(mut c.run)
+    Transport.end_input(mut c.link)
+}
+
+/// The next message, or `.None` once the CLI is done. It goes on past results, so in a session with
+/// more prompts to come use `receive_response`.
+pub fn Client.receive(mut c: Client) -> Option<Message> needs { Transport, std.Log, std.sys.Clock } fails { Error } {
+    loop {
+        let .Some(frame) = next_frame(mut c, .None)? else { return .None }
+        if is_host_only_frame(frame) { continue }
+        if parse_message(frame)? is .Some(message) { return .Some(message) }
+    }
+}
+
+/// The answer to the prompts sent so far; read it with `Response.next`.
+///
+/// ```blood
+/// client.query("Hello")?
+/// let answer = client.receive_response()
+/// while answer.next(mut client)? is .Some(message) { .. }
+/// ```
+pub fn Client.receive_response(_c: Client) -> Response { Response {} }
+
+/// The next message as the CLI sent it, waiting until `deadline` on the clock.
+priv fn next_frame(mut c: Client, deadline: Option<u64>) -> Option<std.json.Value> needs { Transport, std.Log, std.sys.Clock } fails { Error } {
+    loop {
+        if c.unread < c.inbox.len() {
+            let frame = std.mem.replace(mut c.inbox[c.unread], .Null)
+            c.unread += 1
+            if c.unread == c.inbox.len() {
+                c.inbox.clear()
+                c.unread = 0
+            }
+            if c.counts_prompts { PromptLedger.read(mut c.prompts, frame) }
+            return .Some(frame)
+        }
+        if std.mem.take(mut c.failure) is .Some(why) { fail why }
+        if c.ended { return .None }
+        if deadline is .Some(at) && std.sys.Clock.now() >= at { return .None }
+        c.step(deadline ?? std.u64.MAX)?
+    }
+}
+
+/// Writes finished answers, then takes in at most one message. It returns by `until` on the clock,
+/// and earlier when something happened.
+priv fn Client.step(mut c: Client, until: u64) needs { Transport, std.Log, std.sys.Clock } fails { Error } {
+    if std.tasks.scope_cancelled() { fail .Failed { message: "The task that uses the client was cancelled" } }
+    RunState.tick(mut c.run, std.sys.Clock.now())
+    c.close_input_if_over()
+    let busy = c.awaits_callbacks()
+    c.send_answers(if busy { CALLBACK_POLL_NS } else { 0 })
+    c.take_reports(0)
+    let now = std.sys.Clock.now()
+    let limit = std.num.min(until, c.run.ceiling_at ?? std.u64.MAX)
+    let wait = if busy || limit <= now { 0 } else { std.num.min(limit - now, LONGEST_WAIT_NS) }
+    let received = try Transport.receive(mut c.link, wait)
+    match received {
+        .Ok(.Message(m)) => c.take_in(m),
+        .Ok(.Quiet) => {},
+        .Ok(.Ended) => c.finish(.None),
+        .Err(e) => c.finish(.Some(RunState.explain(c.run, e))),
+    }
+}
+
+priv fn Client.finish(mut c: Client, why: Option<Error>) needs { Transport, std.Log } {
+    c.flush_mirror()
+    if why is .Some(e) && !(e is .Result(_)) { std.Log.error("Fatal error in message reader: ${e.text()}") }
+    c.failure = why.clone()
+    c.ended = true
+    RunState.close(mut c.run)
+}
+
+priv fn Client.take_in(mut c: Client, m: std.json.Value) needs { Transport, std.Log, std.sys.Clock } {
+    match json_str_field(m, "type") ?? "" {
+        "control_response" => c.take_response(json_field(m, "response") ?? .Null),
+        "control_request" => c.serve(m),
+        "control_cancel_request" => c.withdraw(json_str_field(m, "request_id") ?? ""),
+        "transcript_mirror" => c.mirror_frame(m),
+        "result" => {
+            // Whoever sees the result can rely on the store having the turn.
+            c.flush_mirror()
+            if RunState.observe(mut c.run, m, std.sys.Clock.now()) { c.inbox.push(m.clone()) }
+        },
+        _ => if RunState.observe(mut c.run, m, std.sys.Clock.now()) { c.inbox.push(m.clone()) },
+    }
+}
+
+priv fn Client.mirror_frame(mut c: Client, m: std.json.Value) { if c.mirror.on && MirrorQueue.add(mut c.mirror.queue, json_str_field(m, "filePath") ?? "", json_items(json_field(m, "entries") ?? .Null)) { c.send_batch() } }
+
+/// Lets the desk write what waits for the store.
+priv fn Client.send_batch(mut c: Client) {
+    let frames = MirrorQueue.take(mut c.mirror.queue)
+    if frames.is_empty() { return }
+    post_batch(c.desk, MirrorBatch { projects: c.mirror.projects.clone(), frames })
+    c.mirror.outstanding += 1
+}
+
+/// Takes in what came of batches, waiting at most `wait_ns` for the first.
+priv fn Client.take_reports(mut c: Client, wait_ns: u64) {
+    let wait = wait_ns
+    while c.mirror.outstanding > 0 && take_report(c.desk, wait) is .Some(report) {
+        wait = 0
+        c.mirror.outstanding -= 1
+        c.mirror.queue.returned.append_cloned(report.unwritten)
+        c.inbox.append_cloned(report.problems)
+    }
+}
+
+/// Waits until everything the CLI mirrored is in the store. Callbacks still get to answer.
+priv fn Client.flush_mirror(mut c: Client) needs { Transport, std.Log } {
+    c.send_batch()
+    while c.mirror.outstanding > 0 && !std.tasks.scope_cancelled() {
+        c.send_answers(0)
+        c.take_reports(CALLBACK_POLL_NS)
+    }
+}
+
+/// Saves the rest of the transcripts, also when the session ends early or its task was cancelled.
+/// This runs on the client's own task inside `defer`, where a cancellation doesn't reach.
+priv fn Client.finish_mirror(mut c: Client) needs { Transport, SessionStore, std.Log, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    if !c.mirror.on { return }
+    let until = std.sys.Clock.now().saturating_add(LAST_LOOK_NS)
+    while !c.ended && std.sys.Clock.now() < until {
+        let received = try Transport.receive(mut c.link, 0)
+        if received is .Ok(.Message(m)) { if json_str_field(m, "type") == .Some("transcript_mirror") { c.mirror_frame(m) } } else { break }
+    }
+    while c.mirror.outstanding > 0 { c.take_reports(CALLBACK_POLL_NS) }
+    let _ = write_batch(MirrorBatch { projects: c.mirror.projects.clone(), frames: MirrorQueue.take(mut c.mirror.queue) })
+}
+
+priv fn Client.take_response(mut c: Client, response: std.json.Value) {
+    let id = json_str_field(response, "request_id") ?? ""
+    if id.is_empty() || id != c.awaited || c.outcome.is_some() { return }
+    c.outcome = .Some(if json_str_field(response, "subtype") == .Some("error") {
+        .Err(json_str_field(response, "error") ?? "Unknown error")
+    } else {
+        let data = json_field(response, "response") ?? .Null
+        .Ok(if data.is_object() { data } else { json_empty_object() })
+    })
+}
+
+/// Asks the CLI something and waits for the answer. Messages that come meanwhile are kept.
+priv fn Client.request(mut c: Client, request: std.json.Value, timeout_ms: u64 = CONTROL_TIMEOUT_MS) -> std.json.Value needs {
+    Transport, std.Log, std.sys.Clock, std.sys.Random
+} fails { Error } {
+    c.requests += 1
+    c.awaited = "req_${c.requests}_${new_uuid()?[0..8]}"
+    c.outcome = .None
+    let kind = json_str_field(request, "subtype") ?? ""
+    let deadline = std.sys.Clock.now().saturating_add(timeout_ms * 1_000_000)
+    Transport.send(mut c.link, control_request_line(c.awaited, request))?
+    while c.outcome.is_none() {
+        if c.failure is .Some(why) { fail why.clone() }
+        if c.ended { fail .Connection { message: "Claude Code ended before it answered the $kind request" } }
+        if std.sys.Clock.now() >= deadline {
+            c.awaited = ""
+            fail .Failed { message: "Control request timeout: $kind" }
+        }
+        c.step(deadline)?
+    }
+    c.awaited = ""
+    match std.mem.take(mut c.outcome) {
+        .Some(.Ok(answer)) => answer.clone(),
+        .Some(.Err(message)) => fail .Failed { message: message.clone() },
+        .None => .Null,
+    }
+}
+
+priv fn Client.awaits_callbacks(c: Client) -> bool {
+    for a in c.active { if !a.settled { return true } }
+    false
+}
+
+/// Passes finished answers on to the CLI, waiting at most `wait_ns` for the first.
+priv fn Client.send_answers(mut c: Client, wait_ns: u64) needs { Transport, std.Log } {
+    let wait = wait_ns
+    while take_answer(c.desk, wait) is .Some(answer) {
+        wait = 0
+        for i in 0..c.active.len() {
+            if c.active[i].id != answer.id { continue }
+            let settled = c.active[i].settled
+            if (try c.active.remove(i)).ok() is .Some(done) { close_active(move done) }
+            if !settled { c.reply(answer.id, answer.reply) }
+            break
+        }
+    }
+}
+
+/// A reply the CLI can't take any more is dropped: it is gone, or it no longer listens.
+priv fn Client.reply(mut c: Client, id: str, reply: Result<std.json.Value, str>) needs { Transport, std.Log } {
+    let sent = try Transport.send(mut c.link, control_reply_line(id, reply))
+    if sent is .Err(e) { std.Log.debug("Could not answer request $id: ${e.text()}") }
+}
+
+/// Starts work on a request from the CLI.
+priv fn Client.serve(mut c: Client, m: std.json.Value) needs { Transport, std.Log } {
+    let id = json_str_field(m, "request_id") ?? ""
+    let request = json_field(m, "request") ?? .Null
+    let kind = json_str_field(request, "subtype") ?? ""
+    match kind {
+        "can_use_tool" => if c.can_use_tool { c.hand_over(id, .Permission(request), .None) } else { c.reply(id, .Err("canUseTool callback is not provided")) },
+        "hook_callback" => c.serve_hook(id, request),
+        "mcp_message" => c.serve_mcp(id, request),
+        _ => c.reply(id, .Err("Unsupported control request subtype: $kind")),
+    }
+}
+
+priv fn Client.hand_over(mut c: Client, id: str, kind: AskKind, rpc: Option<RpcCall>) {
+    let started = ask_desk(c.desk, id, kind, rpc)
+    c.active.push_linear(move started)
+}
+
+priv fn Client.serve_hook(mut c: Client, id: str, request: std.json.Value) needs { Transport, std.Log } {
+    let hook_id = json_str_field(request, "callback_id") ?? ""
+    let number = if hook_id.starts_with("hook_") { std.num.parse_u64(hook_id[5..hook_id.len()]) ?? std.u64.MAX } else { std.u64.MAX }
+    if number >= c.hooks.len() {
+        c.reply(id, .Err("No hook callback found for ID: $hook_id"))
+        return
+    }
+    c.hand_over(id, .Hook {
+        name: c.hooks[number].clone(),
+        input: json_field(request, "input") ?? json_empty_object(),
+        tool_use_id: json_str_field(request, "tool_use_id"),
+    }, .None)
+}
+
+priv fn Client.serve_mcp(mut c: Client, id: str, request: std.json.Value) needs { Transport, std.Log } {
+    let server = json_str_field(request, "server_name") ?? ""
+    let message = json_field(request, "message") ?? .Null
+    if server.is_empty() || !json_truthy(message) {
+        c.reply(id, .Err("Missing server_name or message for MCP request"))
+        return
+    }
+    let rpc = rpc_id(message)
+    if rpc is .Some(number) && c.calls(server, number) is .Some(_) {
+        c.reply(id, .Ok(mcp_reply(.Some(rpc_error(number, RPC_INTERNAL_ERROR, "Request id ${python_repr(number)} is already in flight")))))
+        return
+    }
+    let step: RpcStep = match c.servers.get_view(server) {
+        .Some(.Sdk(tools)) => answer_rpc(tools, message),
+        .Some(.Custom { .. }) => custom_step(message),
+        _ => .Reply(rpc_error(json_field(message, "id") ?? .Null, RPC_METHOD_NOT_FOUND, "Server '$server' not found")),
+    }
+    match step {
+        .Reply(answer) => c.reply(id, .Ok(mcp_reply(.Some(answer)))),
+        .Quiet => c.reply(id, .Ok(mcp_reply(.None))),
+        .Call { tool, arguments, id: number } => c.hand_over(id, .Tool { server: server.clone(), tool, arguments, id: number.clone() }, .Some(RpcCall { server, id: number })),
+        .Forward => c.hand_over(id, .Mcp { server: server.clone(), message }, if rpc is .Some(number) { .Some(RpcCall { server, id: number }) } else { .None }),
+        .Cancel { id: number } => {
+            c.cancel_call(server, number)
+            c.reply(id, .Ok(mcp_reply(.None)))
+        },
+    }
+}
+
+/// Which request under way carries this JSON-RPC call. One whose caller gave up still counts until
+/// its callback returns.
+priv fn Client.calls(c: Client, server: str, number: std.json.Value) -> Option<u64> {
+    for i in 0..c.active.len() {
+        if c.active[i].rpc is .Some(call) && call.server == server && call.id == number { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Client.cancel_call(mut c: Client, server: str, number: std.json.Value) needs { Transport, std.Log } {
+    let .Some(i) = c.calls(server, number) else { return }
+    if c.active[i].settled { return }
+    c.active[i].settled = true
+    c.active[i].cancel.cancel()
+    let id = c.active[i].id.clone()
+    c.reply(id, .Ok(mcp_reply(.Some(rpc_error(number, 0, "Request cancelled")))))
+}
+
+/// The CLI gave up on a request: its callback is cancelled and nothing is sent back.
+priv fn Client.withdraw(mut c: Client, id: str) {
+    for i in 0..c.active.len() {
+        if c.active[i].id == id && !c.active[i].settled {
+            c.active[i].settled = true
+            c.active[i].cancel.cancel()
+        }
+    }
+}
+
+/// Stops what Claude is doing. Read on to its result before you send the next prompt.
+pub fn Client.interrupt(mut c: Client) needs { Transport, std.Log, std.sys.Clock, std.sys.Random } fails { Error } {
+    c.prompts.interrupted = true
+    let _ = c.request(request_of("interrupt"))?
+}
+
+/// Changes the permission mode, and returns the mode now in effect when the CLI says so. The CLI may
+/// keep another one than you asked for.
+pub fn Client.set_permission_mode(mut c: Client, mode: PermissionMode) -> Option<PermissionMode> needs {
+    Transport, std.Log, std.sys.Clock, std.sys.Random
+} fails { Error } {
+    let answer = c.request(request_of("set_permission_mode", [("mode", mode.as_str())]))?
+    let current = json_str_field(answer, "mode") ?? ""
+    // The CLI's other name for it.
+    PermissionMode.from_name(if current == "manual" { "default" } else { current })
+}
+
+/// Switches to another model, or back to the default one.
+pub fn Client.set_model(mut c: Client, model: Option<str>) needs { Transport, std.Log, std.sys.Clock, std.sys.Random } fails { Error } {
+    let request = json_with(request_of("set_model"), "model", if model is .Some(name) { json_str(name) } else { .Null })
+    let _ = c.request(request)?
+}
+
+/// Puts changed files back as they were at a user message. Needs
+/// `Options.enable_file_checkpointing`; the message ids are in `UserMessage.uuid` when `extra_args`
+/// has `replay-user-messages`.
+pub fn Client.rewind_files(mut c: Client, user_message_id: str) needs { Transport, std.Log, std.sys.Clock, std.sys.Random } fails { Error } {
+    let _ = c.request(request_of("rewind_files", [("user_message_id", user_message_id.clone())]))?
+}
+
+/// Tries again to connect to an MCP server.
+pub fn Client.reconnect_mcp_server(mut c: Client, name: str) needs { Transport, std.Log, std.sys.Clock, std.sys.Random } fails { Error } {
+    let _ = c.request(request_of("mcp_reconnect", [("serverName", name.clone())]))?
+}
+
+/// Turns an MCP server on or off; off means its tools are gone.
+pub fn Client.toggle_mcp_server(mut c: Client, name: str, enabled: bool) needs { Transport, std.Log, std.sys.Clock, std.sys.Random } fails { Error } {
+    let _ = c.request(json_with(request_of("mcp_toggle", [("serverName", name.clone())]), "enabled", json_bool(enabled)))?
+}
+
+/// Stops a background task by the id from its `TaskStarted`. A `TaskNotification` with status
+/// `stopped` follows.
+pub fn Client.stop_task(mut c: Client, task_id: str) needs { Transport, std.Log, std.sys.Clock, std.sys.Random } fails { Error } {
+    let _ = c.request(request_of("stop_task", [("task_id", task_id.clone())]))?
+}
+
+/// How each MCP server is doing.
+pub fn Client.mcp_status(mut c: Client) -> Vec<McpServerStatus> needs { Transport, std.Log, std.sys.Clock, std.sys.Random } fails { Error } {
+    let answer = c.request(request_of("mcp_status"))?
+    [McpServerStatus.from_json(s) for s in json_items(json_field(answer, "mcpServers") ?? .Null)]
+}
+
+/// What fills the context window, as `/context` shows it.
+pub fn Client.context_usage(mut c: Client) -> ContextUsage needs { Transport, std.Log, std.sys.Clock, std.sys.Random } fails { Error } {
+    ContextUsage.from_json(c.request(request_of("get_context_usage"))?)
+}
+
+/// What the CLI said about itself when the session opened: its commands, output styles and more.
+pub fn Client.server_info(c: Client) -> std.json.Value { c.info.clone() }

@@ -1,0 +1,204 @@
+namespace claude_agents
+
+test "option_warnings: test_whole_tool_allowed" {
+    let cases: Vec<(str, Option<str>)> = [
+        ("Read", .Some("Read")),
+        ("mcp__server__tool", .Some("mcp__server__tool")),
+        ("Read(*)", .Some("Read")),
+        ("Read()", .Some("Read")),
+        ("mcp__server__tool(*)", .Some("mcp__server__tool")),
+        ("Bash(ls:*)", .None),
+        ("Bash(git log:*)", .None),
+        ("Bash(*.py)", .None),
+        ("", .None),
+        ("   ", .None),
+        ("Bash(ls:*", .None),
+        ("Bash(ls)x", .None),
+        ("(foo)", .None),
+        ("(*)", .None),
+        ("Read(*x", .None),
+    ]
+    for (entry, expected) in cases { assert whole_tool_allowed(entry) == expected }
+}
+
+/// The warning for these allowed tools and this mode, or "" when there is none.
+priv fn shadow_warning(tools: Vec<str>, mode: Option<PermissionMode> = .None) -> str {
+    can_use_tool_shadowed(Options { can_use_tool: true, permission_mode: mode, allowed_tools: tools.clone() }) ?? ""
+}
+
+test "option_warnings: test_bypass_permissions_message" {
+    let message = shadow_warning([], .Some(.BypassPermissions))
+    assert message.contains("bypassPermissions")
+    assert message.contains("PreToolUse")
+}
+
+test "option_warnings: test_bare_entries_message" {
+    let message = shadow_warning(["Read", "mcp__server__tool", "Bash(ls:*)"])
+    assert message.contains("Read, mcp__server__tool")
+    assert !message.contains("Bash(ls:*)")
+    assert message.contains("PreToolUse")
+    assert message.contains("settings files")
+}
+
+test "option_warnings: test_bypass_permissions_takes_precedence_over_bare_entries" {
+    let message = shadow_warning(["Read", "Write"], .Some(.BypassPermissions))
+    assert message.contains("bypassPermissions")
+    assert !message.contains("Read")
+    assert !message.contains("Write")
+}
+
+test "option_warnings: test_preserves_allowed_tools_order" {
+    assert shadow_warning(["Write", "Read"]).contains("Write, Read")
+}
+
+test "option_warnings: test_accept_edits_without_bare_entries_returns_none" {
+    assert shadow_warning([], .Some(.AcceptEdits)) == ""
+}
+
+test "option_warnings: test_accept_edits_still_reports_bare_entries" {
+    let message = shadow_warning(["Read"], .Some(.AcceptEdits))
+    assert message.contains("Read")
+    assert !message.contains("bypassPermissions")
+}
+
+test "option_warnings: test_wildcard_and_empty_specifiers_are_whole_tool_allows" {
+    assert shadow_warning(["Read(*)", "Write()"]).contains("invoked for: Read, Write.")
+}
+
+test "option_warnings: test_blank_entries_never_reach_the_message" {
+    assert shadow_warning(["   ", "Read"]).contains("invoked for: Read.")
+}
+
+test "option_warnings: test_entries_resolving_to_the_same_tool_are_reported_once" {
+    assert shadow_warning(["Read", "Read()", "Read(*)"]).contains("invoked for: Read.")
+}
+
+test "option_warnings: test_dedup_preserves_first_seen_order" {
+    assert shadow_warning(["Write", "Read", "Write()"]).contains("invoked for: Write, Read.")
+}
+
+test "option_warnings: test_specifier_and_empty_entries_return_none" {
+    assert shadow_warning(["Bash(ls:*)", "Bash(git log:*)", "mcp__server__tool(param:value)", ""]) == ""
+}
+
+test "option_warnings: test_empty_allowed_tools_default_mode_returns_none" {
+    assert shadow_warning([]) == ""
+}
+
+/// What preparing these options for a session logs.
+priv fn warnings_for(options: Options) -> Vec<str> fails { Error } {
+    provide { TestLog } {
+        let _ = configure_can_use_tool(options)?
+        warnings()
+    }
+}
+
+test "option_warnings: test_skills_all_shadows_the_skill_tool" {
+    let warned = warnings_for(Options { can_use_tool: true, skills: .Some(.All) })?
+    assert warned.len() == 1 && warned[0].contains("invoked for: Skill")
+}
+
+test "option_warnings: test_named_skills_do_not_shadow" {
+    assert warnings_for(Options { can_use_tool: true, skills: .Some(.Only(["reviewer"])) })?.is_empty()
+}
+
+test "option_warnings: test_skills_all_does_not_duplicate_explicit_skill_entry" {
+    let warned = warnings_for(Options { can_use_tool: true, skills: .Some(.All), allowed_tools: ["Skill"] })?
+    assert warned[0].contains("invoked for: Skill.")
+}
+
+test "option_warnings: test_skills_all_with_wildcard_skill_entry_reports_skill_once" {
+    let warned = warnings_for(Options { can_use_tool: true, skills: .Some(.All), allowed_tools: ["Skill(*)"] })?
+    assert warned[0].contains("invoked for: Skill.")
+}
+
+test "option_warnings: test_skills_all_leaves_caller_allowed_tools_untouched" {
+    let options = Options { can_use_tool: true, skills: .Some(.All), allowed_tools: ["Read"] }
+    let warned = warnings_for(options)?
+    assert warned[0].contains("Read, Skill")
+    assert options.allowed_tools == ["Read"]
+}
+
+test "option_warnings: test_warns_when_callback_set_with_bypass" {
+    let warned = warnings_for(Options { can_use_tool: true, permission_mode: .Some(.BypassPermissions) })?
+    assert warned.len() == 1 && warned[0].contains("bypassPermissions")
+}
+
+test "option_warnings: test_no_warning_without_callback" {
+    assert warnings_for(Options { permission_mode: .Some(.BypassPermissions), allowed_tools: ["Read", "Bash"] })?.is_empty()
+}
+
+test "option_warnings: test_warns_when_callback_set_with_wildcard_specifier" {
+    let warned = warnings_for(Options { can_use_tool: true, allowed_tools: ["Read(*)"] })?
+    assert warned.len() == 1 && warned[0].contains("invoked for: Read")
+}
+
+test "option_warnings: test_no_warning_for_accept_edits_with_specifier_entries" {
+    assert warnings_for(Options { can_use_tool: true, permission_mode: .Some(.AcceptEdits), allowed_tools: ["Bash(ls:*)"] })?.is_empty()
+}
+
+test "option_warnings: test_constructing_shadowed_options_emits_no_warning" {
+    provide { TestLog } {
+        let options = Options { can_use_tool: true, permission_mode: .Some(.BypassPermissions), allowed_tools: ["Read"] }
+        assert options.can_use_tool
+        assert TestLogControl.logged().is_empty()
+    }
+}
+
+test "option_warnings: test_replace_on_shadowed_options_emits_no_warning" {
+    provide { TestLog } {
+        let options = Options { can_use_tool: true, allowed_tools: ["Read"] }
+        let routed = Options { permission_prompt_tool_name: .Some("stdio"), ..options.clone() }
+        assert routed.can_use_tool
+        assert TestLogControl.logged().is_empty()
+    }
+}
+
+priv fn shadow_warnings() -> Vec<str> needs { TestLogControl } { [w.clone() for w in warnings() if w.contains("can_use_tool will not be invoked")] }
+
+test "option_warnings: test_connect_warns_once_for_shadowed_config" {
+    provide { std.sys.Host, std.tasks.PoolTasks, TestLog, Callbacks.Silent, KeptNotes, SessionStore.Memory, ScriptedCli([], answer_text("{}")) } {
+        open_and_leave(Options { can_use_tool: true, allowed_tools: ["Read"] })?
+        assert shadow_warnings().len() == 1
+        assert shadow_warnings()[0].contains("Read")
+    }
+}
+
+test "option_warnings: test_connect_silent_for_non_shadowed_config" {
+    provide { std.sys.Host, std.tasks.PoolTasks, TestLog, Callbacks.Silent, KeptNotes, SessionStore.Memory, ScriptedCli([], answer_text("{}")) } {
+        open_and_leave(Options { can_use_tool: true, allowed_tools: ["Bash(ls:*)"] })?
+        assert shadow_warnings().is_empty()
+    }
+}
+
+/// A CLI that can't be started.
+priv layer Unreachable: Transport needs { std.sys.Process } {
+    fn connect(_options: Options, _environment: Map<str, str>) -> Link fails { Error } { fail .Connection { message: "stopped before connecting" } }
+    fn send(mut _link: Link, _line: str) fails { Error } {}
+    fn receive(mut _link: Link, _wait_ns: u64) -> Received fails { Error } { .Ended }
+    fn end_input(mut _link: Link) {}
+    fn close(move link: Link) { Link.close(move link) }
+}
+
+/// The shadowing warnings of a query that never starts.
+priv fn query_warnings(options: Options) -> Vec<str> needs { std.sys.Host, std.tasks.Tasks } {
+    provide { TestLog, Callbacks.Silent, NoStore, Unreachable } {
+        let messages: Vec<Message> = []
+        let ran = try read_all("hi", options, mut messages)
+        if text_of_failure(ran) == "stopped before connecting" { shadow_warnings() } else { ["the query did not stop before connecting"] }
+    }
+}
+
+test "option_warnings: test_query_warns_for_shadowed_config" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let warned = query_warnings(Options { can_use_tool: true, permission_mode: .Some(.BypassPermissions) })
+        assert warned.len() == 1
+        assert warned[0].contains("bypassPermissions")
+    }
+}
+
+test "option_warnings: test_query_silent_for_non_shadowed_config" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert query_warnings(Options { can_use_tool: true, permission_mode: .Some(.AcceptEdits), allowed_tools: ["Bash(ls:*)"] }).is_empty()
+    }
+}

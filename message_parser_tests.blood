@@ -1,0 +1,583 @@
+namespace claude_agents
+
+priv fn parse_text(text: str) -> Option<Message> fails { Error, std.json.Bad } {
+    parse_message(std.json.Value.parse(text)?)?
+}
+priv struct NotThatMessage { got: str }
+
+priv fn message_kind(m: Option<Message>) -> str {
+    match m {
+        .None => "nothing",
+        .Some(message) => match message {
+            .User(_) => "user",
+            .Assistant(_) => "assistant",
+            .System(_) => "system",
+            .Result(_) => "result",
+            .StreamEvent(_) => "stream_event",
+            .RateLimit(_) => "rate_limit",
+            .ConversationReset(_) => "conversation_reset",
+        },
+    }
+}
+priv fn user_from(text: str) -> UserMessage fails { Error, std.json.Bad, NotThatMessage } {
+    let m = parse_text(text)?
+    if m is .Some(.User(u)) { u.clone() } else { fail NotThatMessage { got: message_kind(m) } }
+}
+priv fn assistant_from(text: str) -> AssistantMessage fails { Error, std.json.Bad, NotThatMessage } {
+    let m = parse_text(text)?
+    if m is .Some(.Assistant(a)) { a.clone() } else { fail NotThatMessage { got: message_kind(m) } }
+}
+priv fn system_from(text: str) -> SystemMessage fails { Error, std.json.Bad, NotThatMessage } {
+    let m = parse_text(text)?
+    if m is .Some(.System(s)) { s.clone() } else { fail NotThatMessage { got: message_kind(m) } }
+}
+priv fn result_from(text: str) -> ResultMessage fails { Error, std.json.Bad, NotThatMessage } {
+    let m = parse_text(text)?
+    if m is .Some(.Result(r)) { r.clone() } else { fail NotThatMessage { got: message_kind(m) } }
+}
+
+priv fn value(text: str) -> std.json.Value fails { std.json.Bad } { std.json.Value.parse(text)? }
+
+/// The text of the failure `text` parses to, or `""` when it parses.
+priv fn parse_refusal(text: str) -> str fails { std.json.Bad } {
+    let data = value(text)?
+    let parsed = try parse_message(data)
+    if parsed is .Err(e) { e.text() } else { "" }
+}
+
+test "message_parser: test_parse_valid_user_message" {
+    let m = user_from(r#"{"type":"user","message":{"content":[{"type":"text","text":"Hello"}]}}"#)?
+    assert m.content is .Blocks(b) && b.len() == 1 && b[0] is .Text(t) && t.text == "Hello"
+}
+
+test "message_parser: test_parse_user_message_with_uuid" {
+    let m = user_from(r#"{"type":"user","uuid":"msg-abc123-def456","message":{"content":[{"type":"text","text":"Hello"}]}}"#)?
+    assert m.uuid == .Some("msg-abc123-def456")
+    assert m.content is .Blocks(b) && b.len() == 1
+}
+
+test "message_parser: test_parse_user_message_origin" {
+    let peer = r#"{"kind":"peer","from":"peer-addr","name":"other-session","verifiedPeerPid":4242,"someFutureField":true}"#
+    for content in ["\"hi\"", r#"[{"type":"text","text":"hi"}]"#] {
+        let m = user_from("{\"type\":\"user\",\"message\":{\"content\":$content},\"origin\":$peer}")?
+        assert m.origin is .Some(o) && o.data == value(peer)? && o.kind == "peer" && o.text("from") == .Some("peer-addr")
+    }
+}
+
+test "message_parser: test_parse_user_message_origin_absent_or_malformed" {
+    for extra in ["", ",\"origin\":null", ",\"origin\":\"human\"", ",\"origin\":{}"] {
+        let m = user_from("{\"type\":\"user\",\"message\":{\"content\":\"hi\"}$extra}")?
+        assert m.origin is .None
+    }
+}
+
+test "message_parser: test_parse_user_message_with_tool_use" {
+    let m = user_from(r#"{"type":"user","message":{"content":[
+        {"type":"text","text":"Let me read this file"},
+        {"type":"tool_use","id":"tool_456","name":"Read","input":{"file_path":"/example.txt"}}]}}"#)?
+    assert m.content is .Blocks(b) && b.len() == 2 && b[0] is .Text(_)
+    assert m.content is .Blocks(b) && b[1] is .ToolUse(t) && t.id == "tool_456" && t.name == "Read" && t.input == value(r#"{"file_path":"/example.txt"}"#)?
+}
+
+test "message_parser: test_parse_user_message_with_tool_result" {
+    let m = user_from(r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tool_789","content":"File contents here"}]}}"#)?
+    assert m.content is .Blocks(b) && b.len() == 1 && b[0] is .ToolResult(t) && t.tool_use_id == "tool_789" && t.content == .Some(json_str("File contents here"))
+}
+
+test "message_parser: test_parse_user_message_with_tool_result_error" {
+    let m = user_from(r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tool_error","content":"File not found","is_error":true}]}}"#)?
+    assert m.content is .Blocks(b) && b.len() == 1 && b[0] is .ToolResult(t) && t.tool_use_id == "tool_error" && t.content == .Some(json_str("File not found")) && t.is_error == .Some(true)
+}
+
+test "message_parser: test_parse_user_message_with_mixed_content" {
+    let m = user_from(r#"{"type":"user","message":{"content":[
+        {"type":"text","text":"Here's what I found:"},
+        {"type":"tool_use","id":"use_1","name":"Search","input":{"query":"test"}},
+        {"type":"tool_result","tool_use_id":"use_1","content":"Search results"},
+        {"type":"text","text":"What do you think?"}]}}"#)?
+    assert m.content is .Blocks(b) && b.len() == 4 && b[0] is .Text(_) && b[1] is .ToolUse(_) && b[2] is .ToolResult(_) && b[3] is .Text(_)
+}
+
+test "message_parser: test_parse_user_message_inside_subagent" {
+    let m = user_from(r#"{"type":"user","message":{"content":[{"type":"text","text":"Hello"}]},"parent_tool_use_id":"toolu_01Xrwd5Y13sEHtzScxR77So8"}"#)?
+    assert m.parent_tool_use_id == .Some("toolu_01Xrwd5Y13sEHtzScxR77So8")
+}
+
+test "message_parser: test_parse_user_message_with_tool_use_result" {
+    let result = r#"{"filePath":"/path/to/file.py","oldString":"old code","newString":"new code","originalFile":"full file contents",
+        "structuredPatch":[{"oldStart":33,"oldLines":7,"newStart":33,"newLines":7,"lines":["   # comment","-      old line","+      new line"]}],
+        "userModified":false,"replaceAll":false}"#
+    let m = user_from("""
+        {"type":"user","message":{"role":"user","content":[
+            {"tool_use_id":"toolu_vrtx_01KXWexk3NJdwkjWzPMGQ2F1","type":"tool_result","content":"The file has been updated."}]},
+         "parent_tool_use_id":null,"session_id":"84afb479-17ae-49af-8f2b-666ac2530c3a",
+         "uuid":"2ace3375-1879-48a0-a421-6bce25a9295a","tool_use_result":$result}
+        """)?
+    let .Some(got) = m.tool_use_result else { assert false; return }
+    assert got == value(result)?
+    assert json_str_field(got, "filePath") == .Some("/path/to/file.py")
+    assert json_str_field(got, "oldString") == .Some("old code")
+    assert json_str_field(got, "newString") == .Some("new code")
+    assert json_i64_field(got.get("structuredPatch")?.at(0)?, "oldStart") == .Some(33)
+    assert m.uuid == .Some("2ace3375-1879-48a0-a421-6bce25a9295a")
+}
+
+test "message_parser: test_parse_user_message_with_string_content_and_tool_use_result" {
+    let m = user_from(r#"{"type":"user","message":{"content":"Simple string content"},"tool_use_result":{"filePath":"/path/to/file.py","userModified":true}}"#)?
+    assert m.content is .Text(t) && t == "Simple string content"
+    assert m.tool_use_result == .Some(value(r#"{"filePath":"/path/to/file.py","userModified":true}"#)?)
+}
+
+test "message_parser: test_tool_use_result_matches_its_declared_type" {
+    for result in [r#"[{"type":"text","text":"hi"}]"#, r#""Error: denied""#, r#"{"a":1}"#] {
+        let m = user_from("{\"type\":\"user\",\"message\":{\"content\":\"x\"},\"tool_use_result\":$result}")?
+        assert m.tool_use_result == .Some(value(result)?)
+    }
+}
+
+test "message_parser: test_parse_valid_assistant_message" {
+    let m = assistant_from(r#"{"type":"assistant","message":{"content":[
+        {"type":"text","text":"Hello"},
+        {"type":"tool_use","id":"tool_123","name":"Read","input":{"file_path":"/test.txt"}}],"model":"claude-opus-4-1-20250805"}}"#)?
+    assert m.content.len() == 2 && m.content[0] is .Text(_) && m.content[1] is .ToolUse(_)
+    assert m.text() == "Hello"
+}
+
+test "message_parser: test_parse_assistant_message_with_thinking" {
+    let m = assistant_from(r#"{"type":"assistant","message":{"content":[
+        {"type":"thinking","thinking":"I'm thinking about the answer...","signature":"sig-123"},
+        {"type":"text","text":"Here's my response"}],"model":"claude-opus-4-1-20250805"}}"#)?
+    assert m.content.len() == 2
+    assert m.content[0] is .Thinking(t) && t.thinking == "I'm thinking about the answer..." && t.signature == "sig-123"
+    assert m.content[1] is .Text(t) && t.text == "Here's my response"
+}
+
+test "message_parser: test_parse_assistant_message_with_server_tool_use" {
+    let m = assistant_from(r#"{"type":"assistant","message":{"content":[{"type":"server_tool_use","id":"srvtoolu_01ABC","name":"advisor","input":{}}],"model":"claude-sonnet-4-5"}}"#)?
+    assert m.content.len() == 1
+    assert m.content[0] is .ServerToolUse(t) && t.id == "srvtoolu_01ABC" && t.name == "advisor" && t.input == json_empty_object()
+}
+
+test "message_parser: test_parse_assistant_message_with_server_tool_result" {
+    let content = r#"{"type":"advisor_result","text":"Consider edge cases around empty input."}"#
+    let m = assistant_from("{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"advisor_tool_result\",\"tool_use_id\":\"srvtoolu_01ABC\",\"content\":$content}],\"model\":\"claude-sonnet-4-5\"}}")?
+    assert m.content.len() == 1
+    assert m.content[0] is .ServerToolResult(t) && t.tool_use_id == "srvtoolu_01ABC" && t.content == value(content)?
+}
+
+test "message_parser: test_parse_assistant_message_with_redacted_advisor_result" {
+    let m = assistant_from(r#"{"type":"assistant","message":{"content":[{"type":"advisor_tool_result","tool_use_id":"srvtoolu_01ABC",
+        "content":{"type":"advisor_redacted_result","encrypted_content":"EuYDCioIDhgC..."}}],"model":"claude-sonnet-4-5"}}"#)?
+    assert m.content[0] is .ServerToolResult(t) && json_str_field(t.content, "type") == .Some("advisor_redacted_result") && json_str_field(t.content, "encrypted_content") == .Some("EuYDCioIDhgC...")
+}
+
+test "message_parser: test_parse_assistant_message_with_usage" {
+    let usage = r#"{"input_tokens":100,"output_tokens":50,"cache_read_input_tokens":2000,"cache_creation_input_tokens":500}"#
+    let m = assistant_from("{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"hi\"}],\"model\":\"claude-opus-4-5\",\"usage\":$usage}}")?
+    assert m.usage == .Some(value(usage)?)
+}
+
+test "message_parser: test_parse_assistant_message_without_usage" {
+    let m = assistant_from(r#"{"type":"assistant","message":{"content":[{"type":"text","text":"hi"}],"model":"claude-opus-4-5"}}"#)?
+    assert m.usage is .None
+}
+
+test "message_parser: test_parse_valid_system_message" {
+    assert system_from(r#"{"type":"system","subtype":"start"}"#)?.subtype == "start"
+}
+
+test "message_parser: test_parse_task_started_message" {
+    let m = system_from(r#"{"type":"system","subtype":"task_started","task_id":"task-abc","tool_use_id":"toolu_01",
+        "description":"Reticulating splines","task_type":"background","uuid":"uuid-1","session_id":"session-1"}"#)?
+    assert m.detail == .TaskStarted(TaskStarted {
+        task_id: "task-abc", description: "Reticulating splines", uuid: "uuid-1", session_id: "session-1",
+        tool_use_id: .Some("toolu_01"), task_type: .Some("background"),
+    })
+}
+
+test "message_parser: test_parse_task_started_message_optional_fields_absent" {
+    let m = system_from(r#"{"type":"system","subtype":"task_started","task_id":"task-abc","description":"Working","uuid":"uuid-1","session_id":"session-1"}"#)?
+    assert m.detail is .TaskStarted(t) && t.tool_use_id is .None && t.task_type is .None
+}
+
+test "message_parser: test_parse_task_progress_message" {
+    let m = system_from(r#"{"type":"system","subtype":"task_progress","task_id":"task-abc","tool_use_id":"toolu_01","description":"Halfway there",
+        "usage":{"total_tokens":1234,"tool_uses":5,"duration_ms":9876},"last_tool_name":"Read","uuid":"uuid-2","session_id":"session-1"}"#)?
+    assert m.detail == .TaskProgress(TaskProgress {
+        task_id: "task-abc", description: "Halfway there", usage: TaskUsage { total_tokens: 1234, tool_uses: 5, duration_ms: 9876 },
+        uuid: "uuid-2", session_id: "session-1", tool_use_id: .Some("toolu_01"), last_tool_name: .Some("Read"),
+    })
+}
+
+test "message_parser: test_parse_task_notification_message" {
+    let m = system_from(r#"{"type":"system","subtype":"task_notification","task_id":"task-abc","tool_use_id":"toolu_01","status":"completed",
+        "output_file":"/tmp/out.md","summary":"All done","usage":{"total_tokens":2000,"tool_uses":7,"duration_ms":12345},"uuid":"uuid-3","session_id":"session-1"}"#)?
+    assert m.detail == .TaskNotification(TaskNotification {
+        task_id: "task-abc", status: "completed", output_file: "/tmp/out.md", summary: "All done", uuid: "uuid-3", session_id: "session-1",
+        tool_use_id: .Some("toolu_01"), usage: .Some(TaskUsage { total_tokens: 2000, tool_uses: 7, duration_ms: 12345 }),
+    })
+}
+
+test "message_parser: test_parse_task_notification_message_optional_fields_absent" {
+    let m = system_from(r#"{"type":"system","subtype":"task_notification","task_id":"task-abc","status":"failed","output_file":"/tmp/out.md","summary":"Boom","uuid":"uuid-3","session_id":"session-1"}"#)?
+    assert m.detail is .TaskNotification(t) && t.status == "failed" && t.usage is .None && t.tool_use_id is .None
+}
+
+test "message_parser: test_parse_task_updated_message_terminal" {
+    let m = system_from(r#"{"type":"system","subtype":"task_updated","task_id":"task-abc","patch":{"status":"completed","end_time":1780405729183},"uuid":"uuid-4","session_id":"session-1"}"#)?
+    assert m.detail == .TaskUpdated(TaskUpdated {
+        task_id: "task-abc", patch: value(r#"{"status":"completed","end_time":1780405729183}"#)?, status: .Some("completed"),
+        session_id: .Some("session-1"), uuid: .Some("uuid-4"),
+    })
+    assert is_terminal_task_status("completed")
+}
+
+test "message_parser: test_parse_task_updated_message_minimal" {
+    let m = system_from(r#"{"type":"system","subtype":"task_updated","task_id":"b1m21w89v","patch":{"status":"completed","end_time":1780405729183}}"#)?
+    assert m.detail is .TaskUpdated(t) && t.task_id == "b1m21w89v" && t.status == .Some("completed") && t.uuid is .None && t.session_id is .None
+}
+
+test "message_parser: test_parse_task_updated_message_non_terminal_statuses" {
+    for status in ["pending", "running", "paused"] {
+        let m = system_from("{\"type\":\"system\",\"subtype\":\"task_updated\",\"task_id\":\"task-abc\",\"patch\":{\"status\":\"$status\"}}")?
+        assert m.detail is .TaskUpdated(t) && t.status == .Some(status.clone()) && !is_terminal_task_status(status)
+    }
+}
+
+test "message_parser: test_parse_task_updated_message_no_patch" {
+    let m = system_from(r#"{"type":"system","subtype":"task_updated","task_id":"task-abc"}"#)?
+    assert m.detail is .TaskUpdated(t) && t.patch == json_empty_object() && t.status is .None
+}
+
+test "message_parser: test_parse_task_updated_message_patch_without_status" {
+    let m = system_from(r#"{"type":"system","subtype":"task_updated","task_id":"task-abc","patch":{"end_time":1780405729183}}"#)?
+    assert m.detail is .TaskUpdated(t) && t.patch == value(r#"{"end_time":1780405729183}"#)? && t.status is .None
+}
+
+test "message_parser: test_parse_task_updated_message_non_dict_patch" {
+    for patch in ["\"completed\"", "[\"completed\"]", "42", "null"] {
+        let m = system_from("{\"type\":\"system\",\"subtype\":\"task_updated\",\"task_id\":\"task-abc\",\"patch\":$patch}")?
+        assert m.detail is .TaskUpdated(t) && t.patch == json_empty_object() && t.status is .None
+    }
+}
+
+test "message_parser: test_parse_task_updated_message_terminal_statuses" {
+    for status in ["completed", "failed", "killed"] {
+        let m = system_from("{\"type\":\"system\",\"subtype\":\"task_updated\",\"task_id\":\"task-abc\",\"patch\":{\"status\":\"$status\"}}")?
+        assert m.detail is .TaskUpdated(t) && t.status == .Some(status.clone()) && is_terminal_task_status(status)
+    }
+}
+
+test "message_parser: test_parse_task_updated_killed_is_terminal" {
+    let m = system_from(r#"{"type":"system","subtype":"task_updated","task_id":"bs2r8eew4","patch":{"status":"killed","end_time":1780405729183}}"#)?
+    assert m.detail is .TaskUpdated(t) && t.status == .Some("killed")
+    assert is_terminal_task_status("killed")
+}
+
+test "message_parser: test_task_updated_backward_compat_isinstance" {
+    let text = r#"{"type":"system","subtype":"task_updated","task_id":"t1","patch":{"status":"failed"},"uuid":"u1","session_id":"s1"}"#
+    let m = system_from(text)?
+    assert m.detail is .TaskUpdated(_) && m.subtype == "task_updated" && m.data == value(text)?
+}
+
+test "message_parser: test_task_message_backward_compat_isinstance" {
+    assert system_from(r#"{"type":"system","subtype":"task_started","task_id":"t1","description":"desc","uuid":"u1","session_id":"s1"}"#)?.detail is .TaskStarted(_)
+    assert system_from(r#"{"type":"system","subtype":"task_progress","task_id":"t1","description":"desc","usage":{"total_tokens":1,"tool_uses":0,"duration_ms":10},"uuid":"u2","session_id":"s1"}"#)?.detail is .TaskProgress(_)
+    assert system_from(r#"{"type":"system","subtype":"task_notification","task_id":"t1","status":"stopped","output_file":"/o","summary":"s","uuid":"u3","session_id":"s1"}"#)?.detail is .TaskNotification(_)
+}
+
+test "message_parser: test_task_message_backward_compat_base_fields" {
+    let text = r#"{"type":"system","subtype":"task_started","task_id":"t1","description":"desc","uuid":"u1","session_id":"s1"}"#
+    let m = system_from(text)?
+    assert m.detail is .TaskStarted(_) && m.subtype == "task_started" && m.data == value(text)?
+    assert json_str_field(m.data, "task_id") == .Some("t1")
+}
+
+test "message_parser: test_unknown_system_subtype_yields_generic" {
+    let text = r#"{"type":"system","subtype":"some_future_subtype","foo":"bar"}"#
+    let m = system_from(text)?
+    assert m.detail is .Other && m.subtype == "some_future_subtype" && m.data == value(text)?
+}
+
+test "message_parser: test_parse_assistant_message_inside_subagent" {
+    let m = assistant_from(r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Hello"},
+        {"type":"tool_use","id":"tool_123","name":"Read","input":{"file_path":"/test.txt"}}],"model":"claude-opus-4-1-20250805"},
+        "parent_tool_use_id":"toolu_01Xrwd5Y13sEHtzScxR77So8"}"#)?
+    assert m.parent_tool_use_id == .Some("toolu_01Xrwd5Y13sEHtzScxR77So8")
+}
+
+/// A `result` message with `extra` members added to the required ones.
+priv fn result_with(extra: str) -> str {
+    "{\"type\":\"result\",\"subtype\":\"success\",\"duration_ms\":1000,\"duration_api_ms\":500,\"is_error\":false,\"num_turns\":2,\"session_id\":\"session_123\"$extra}"
+}
+
+test "message_parser: test_parse_valid_result_message" {
+    let m = result_from(result_with(""))?
+    assert m.subtype == "success" && m.stop_reason is .None
+    assert m.duration_ms == 1000 && m.duration_api_ms == 500 && m.num_turns == 2 && !m.is_error && m.session_id == "session_123"
+}
+
+test "message_parser: test_parse_result_message_with_stop_reason" {
+    let m = result_from(result_with(r#","stop_reason":"end_turn","result":"Done""#))?
+    assert m.stop_reason == .Some("end_turn") && m.result == .Some("Done")
+}
+
+test "message_parser: test_parse_result_message_with_null_stop_reason" {
+    let m = result_from(r#"{"type":"result","subtype":"error_max_turns","duration_ms":1000,"duration_api_ms":500,"is_error":true,"num_turns":10,"session_id":"session_123","stop_reason":null}"#)?
+    assert m.stop_reason is .None
+}
+
+test "message_parser: test_parse_result_message_with_terminal_reason" {
+    assert result_from(result_with(r#","result":"","terminal_reason":"aborted_tools""#))?.terminal_reason == .Some("aborted_tools")
+}
+
+test "message_parser: test_parse_result_message_origin" {
+    assert result_from(result_with(""))?.origin is .None
+    assert result_from(result_with(r#","origin":{"kind":"human"}"#))?.origin is .Some(o) && o.data == value(r#"{"kind":"human"}"#)?
+    for subkind in ["scheduled-trigger", "peer-send-message"] {
+        let origin = "{\"kind\":\"task-notification\",\"subkind\":\"$subkind\"}"
+        assert result_from(result_with(",\"origin\":$origin"))?.origin is .Some(o) && o.data == value(origin)? && o.text("subkind") == .Some(subkind.clone())
+    }
+    assert result_from(result_with(r#","origin":{"kind":"unclassified"}"#))?.origin is .Some(o) && o.kind == "unclassified"
+}
+
+test "message_parser: test_parse_user_message_uuids" {
+    let assistant = r#"{"type":"assistant","message":{"content":[],"model":"claude-opus-4-6"}"#
+    let event = r#"{"type":"stream_event","uuid":"event-1","session_id":"session_123","event":{"type":"message_start"}"#
+    let success = r#"{"type":"result","subtype":"success","duration_ms":1000,"duration_api_ms":500,"is_error":false,"num_turns":2,"session_id":"session_123""#
+    let failure = r#"{"type":"result","subtype":"error_during_execution","duration_ms":1000,"duration_api_ms":500,"is_error":true,"num_turns":2,"session_id":"session_123""#
+    let merged: Vec<str> = ["user-1", "user-2"]
+    let cases: Vec<(str, Option<str>, Option<Vec<str>>)> = [
+        ("", .None, .None),
+        (r#","user_message_uuid":"user-1""#, .Some("user-1"), .None),
+        (r#","user_message_uuid":"user-2","user_message_uuids":["user-1","user-2"]"#, .Some("user-2"), .Some(merged)),
+    ]
+    for case in cases {
+        let extra = case.0.clone()
+        let a = assistant_from("$assistant$extra}")?
+        assert a.user_message_uuid == case.1 && a.user_message_uuids == case.2
+        let e = parse_text("$event$extra}")?
+        assert e is .Some(.StreamEvent(s)) && s.user_message_uuid == case.1 && s.user_message_uuids == case.2
+        for frame in [success.clone(), failure.clone()] {
+            let r = result_from("$frame$extra}")?
+            assert r.user_message_uuid == case.1 && r.user_message_uuids == case.2
+        }
+    }
+}
+
+test "message_parser: test_parse_result_message_empty_user_message_uuids" {
+    let m = result_from(result_with(r#","user_message_uuids":[]"#))?
+    assert m.user_message_uuid is .None
+    assert m.user_message_uuids is .Some(u) && u.is_empty()
+}
+
+test "message_parser: test_parse_result_message_missing_terminal_reason_is_none" {
+    assert result_from(result_with(""))?.terminal_reason is .None
+}
+
+test "message_parser: test_parse_rate_limit_event" {
+    let m = parse_text(r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","resetsAt":1700000000,"rateLimitType":"five_hour","utilization":0.91},"uuid":"abc-123","session_id":"session_xyz"}"#)?
+    let .Some(.RateLimit(e)) = m else { assert false; return }
+    assert e.uuid == "abc-123" && e.session_id == "session_xyz"
+    assert e.rate_limit_info.status == "allowed_warning"
+    assert e.rate_limit_info.resets_at == .Some(1700000000)
+    assert e.rate_limit_info.rate_limit_type == .Some("five_hour")
+    assert e.rate_limit_info.utilization == .Some(0.91)
+}
+
+test "message_parser: test_parse_conversation_reset" {
+    let m = parse_text(r#"{"type":"conversation_reset","new_conversation_id":"d2f4a573-ca99-42a2-bb7a-905b40c908e8","uuid":"msg-1","session_id":"66694129-ce74-4ee1-9b0f-994155ac97ba"}"#)?
+    assert m is .Some(.ConversationReset(r)) && r.new_conversation_id == "d2f4a573-ca99-42a2-bb7a-905b40c908e8" && r.uuid == "msg-1" && r.session_id == "66694129-ce74-4ee1-9b0f-994155ac97ba"
+}
+
+test "message_parser: test_parse_conversation_reset_missing_field" {
+    assert parse_refusal(r#"{"type":"conversation_reset","uuid":"u","session_id":"s"}"#)?.contains("new_conversation_id")
+}
+
+test "message_parser: test_parse_invalid_data_type" {
+    assert parse_refusal("\"not a dict\"")? == "Invalid message data type (expected dict, got str)"
+}
+
+test "message_parser: test_parse_missing_type_field" {
+    assert parse_refusal(r#"{"message":{"content":[]}}"#)? == "Message missing 'type' field"
+}
+
+test "message_parser: test_parse_unknown_message_type" {
+    assert parse_text(r#"{"type":"unknown_type"}"#)? is .None
+}
+
+test "message_parser: test_parse_user_message_missing_fields" {
+    assert parse_refusal(r#"{"type":"user"}"#)? == "Missing required field in user message: 'message'"
+}
+
+test "message_parser: test_parse_assistant_message_missing_fields" {
+    assert parse_refusal(r#"{"type":"assistant"}"#)? == "Missing required field in assistant message: 'message'"
+}
+
+test "message_parser: test_parse_assistant_string_content_raises" {
+    assert parse_refusal(r#"{"type":"assistant","message":{"model":"m","content":"hi"}}"#)? == "Invalid assistant content (expected list, got str)"
+}
+
+test "message_parser: test_non_dict_content_block_raises_documented_error" {
+    assert parse_refusal(r#"{"type":"assistant","message":{"content":["oops"],"model":"m"}}"#)? == "Invalid content block (expected dict, got str)"
+    assert parse_refusal(r#"{"type":"user","message":{"content":["oops"]}}"#)? == "Invalid content block (expected dict, got str)"
+}
+
+test "message_parser: test_parse_system_message_missing_fields" {
+    assert parse_refusal(r#"{"type":"system"}"#)? == "Missing required field in system message: 'subtype'"
+}
+
+test "message_parser: test_parse_result_message_missing_fields" {
+    assert parse_refusal(r#"{"type":"result","subtype":"success"}"#)? == "Missing required field in result message: 'duration_ms'"
+}
+
+test "message_parser: test_message_parse_error_contains_data" {
+    let data = value(r#"{"type":"assistant"}"#)?
+    let r = try parse_message(data)
+    assert r is .Err(.MessageParse { data: kept, .. }) && kept == data
+}
+
+test "message_parser: test_parse_assistant_message_without_error" {
+    assert assistant_from(r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Hello"}],"model":"claude-opus-4-5-20251101"}}"#)?.error is .None
+}
+
+test "message_parser: test_parse_assistant_message_with_authentication_error" {
+    let m = assistant_from(r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Invalid API key · Fix external API key"}],"model":"<synthetic>"},"session_id":"test-session","error":"authentication_failed"}"#)?
+    assert m.error == .Some("authentication_failed") && m.content.len() == 1 && m.content[0] is .Text(_)
+}
+
+test "message_parser: test_parse_assistant_message_with_unknown_error" {
+    let m = assistant_from(r#"{"type":"assistant","message":{"content":[{"type":"text","text":"API Error: 500 {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"Internal server error\"}}"}],"model":"<synthetic>"},"session_id":"test-session","error":"unknown"}"#)?
+    assert m.error == .Some("unknown")
+}
+
+test "message_parser: test_parse_assistant_message_with_rate_limit_error" {
+    assert assistant_from(r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Rate limit exceeded"}],"model":"<synthetic>"},"error":"rate_limit"}"#)?.error == .Some("rate_limit")
+}
+
+test "message_parser: test_parse_assistant_message_with_all_fields" {
+    let m = assistant_from(r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Hello"}],"model":"claude-sonnet-4-5-20250929",
+        "id":"msg_01HRq7YZE3apPqSHydvG77Ve","stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":5}},
+        "session_id":"fdf2d90a-fd9e-4736-ae35-806edd13643f","uuid":"0dbd2453-1209-4fe9-bd51-4102f64e33df"}"#)?
+    assert m.message_id == .Some("msg_01HRq7YZE3apPqSHydvG77Ve")
+    assert m.stop_reason == .Some("end_turn")
+    assert m.session_id == .Some("fdf2d90a-fd9e-4736-ae35-806edd13643f")
+    assert m.uuid == .Some("0dbd2453-1209-4fe9-bd51-4102f64e33df")
+    assert m.usage == .Some(value(r#"{"input_tokens":10,"output_tokens":5}"#)?)
+}
+
+test "message_parser: test_parse_assistant_message_optional_fields_absent" {
+    let m = assistant_from(r#"{"type":"assistant","message":{"content":[{"type":"text","text":"hi"}],"model":"claude-opus-4-5"}}"#)?
+    assert m.message_id is .None && m.stop_reason is .None && m.session_id is .None && m.uuid is .None
+}
+
+test "message_parser: test_parse_result_message_with_model_usage" {
+    let m = result_from(r#"{"type":"result","subtype":"success","duration_ms":3000,"duration_api_ms":2000,"is_error":false,"num_turns":1,
+        "session_id":"fdf2d90a-fd9e-4736-ae35-806edd13643f","stop_reason":"end_turn","total_cost_usd":0.0106,
+        "usage":{"input_tokens":3,"output_tokens":24},"result":"Hello",
+        "modelUsage":{"claude-sonnet-4-5-20250929":{"inputTokens":3,"outputTokens":24,"cacheReadInputTokens":20012,"costUSD":0.0106,"contextWindow":200000,"maxOutputTokens":64000}},
+        "permission_denials":[],"uuid":"d379c496-f33a-4ea4-b920-3c5483baa6f7"}"#)?
+    let .Some(usage) = m.usage_by_model("claude-sonnet-4-5-20250929") else { assert false; return }
+    assert usage.cost_usd == 0.0106 && usage.input_tokens == 3 && usage.cache_read_input_tokens == 20012 && usage.max_output_tokens == 64000
+    assert m.usage_by_model("other") is .None
+    assert m.total_cost_usd == .Some(0.0106)
+    assert m.permission_denials is .Some(d) && d.is_empty()
+    assert m.uuid == .Some("d379c496-f33a-4ea4-b920-3c5483baa6f7")
+}
+
+test "message_parser: test_parse_result_message_optional_fields_absent" {
+    let m = result_from(result_with(""))?
+    assert m.model_usage is .None && m.permission_denials is .None && m.deferred_tool_use is .None
+    assert m.errors is .None && m.api_error_status is .None && m.uuid is .None
+}
+
+test "message_parser: test_parse_result_message_with_deferred_tool_use" {
+    let m = result_from(result_with(r#","deferred_tool_use":{"id":"toolu_01abc","name":"Bash","input":{"command":"rm -rf /tmp/scratch"}}"#))?
+    assert m.deferred_tool_use == .Some(DeferredToolUse { id: "toolu_01abc", name: "Bash", input: value(r#"{"command":"rm -rf /tmp/scratch"}"#)? })
+}
+
+test "message_parser: test_parse_result_message_with_errors" {
+    let m = result_from(r#"{"type":"result","subtype":"error_during_execution","duration_ms":5000,"duration_api_ms":3000,"is_error":true,"num_turns":3,"session_id":"session_456",
+        "errors":["Tool execution failed: permission denied","Unable to write to /etc/hosts"],"uuid":"err-uuid-789"}"#)?
+    assert m.errors is .Some(e) && e == ["Tool execution failed: permission denied", "Unable to write to /etc/hosts"]
+    assert m.is_error && m.subtype == "error_during_execution" && m.uuid == .Some("err-uuid-789")
+}
+
+test "message_parser: test_parse_result_message_with_api_error_status" {
+    let m = result_from(r#"{"type":"result","subtype":"success","duration_ms":2000,"duration_api_ms":1500,"is_error":true,"num_turns":1,"session_id":"session_overload","api_error_status":529}"#)?
+    assert m.api_error_status == .Some(529) && m.is_error && m.subtype == "success"
+}
+
+test "message_parser: test_parse_result_message_success_no_errors" {
+    let m = result_from(result_with(r#","result":"Task completed successfully""#))?
+    assert m.errors is .None && m.result == .Some("Task completed successfully")
+}
+
+test "message_parser: test_parse_hook_event_message" {
+    let text = r#"{"type":"system","subtype":"hook_started","hook_event":"PreToolUse","hook_name":"PreToolUse","session_id":"sess-123","uuid":"uuid-456","tool_name":"Bash","tool_input":{"command":"ls"}}"#
+    let m = system_from(text)?
+    assert m.subtype == "hook_started" && m.data == value(text)?
+    assert m.detail == .HookEvent(HookEvent { hook_event_name: "PreToolUse", session_id: .Some("sess-123"), uuid: .Some("uuid-456") })
+}
+
+test "message_parser: test_parse_hook_event_message_response" {
+    let m = system_from(r#"{"type":"system","subtype":"hook_response","hook_event":"PostToolUse","hook_name":"PostToolUse","session_id":"sess-123","uuid":"uuid-789","output":"","exit_code":0,"outcome":"success"}"#)?
+    assert m.subtype == "hook_response"
+    assert m.detail == .HookEvent(HookEvent { hook_event_name: "PostToolUse", session_id: .Some("sess-123"), uuid: .Some("uuid-789") })
+    assert json_str_field(m.data, "output") == .Some("")
+    assert json_i64_field(m.data, "exit_code") == .Some(0)
+    assert json_str_field(m.data, "outcome") == .Some("success")
+}
+
+test "message_parser: test_parse_hook_event_message_isinstance_system" {
+    let m = system_from(r#"{"type":"system","subtype":"hook_started","hook_event":"PreToolUse"}"#)?
+    assert m.detail is .HookEvent(_)
+}
+
+test "message_parser: test_parse_hook_event_message_minimal" {
+    let m = system_from(r#"{"type":"system","subtype":"hook_started","hook_name":"Stop"}"#)?
+    assert m.subtype == "hook_started"
+    assert m.detail == .HookEvent(HookEvent { hook_event_name: "Stop" })
+}
+
+test "rate_limit_event_repro: test_rate_limit_event_parsed_as_typed_message" {
+    let m = parse_text(r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","resetsAt":1700000000,"rateLimitType":"five_hour","utilization":0.85,"isUsingOverage":false},
+        "uuid":"550e8400-e29b-41d4-a716-446655440000","session_id":"test-session-id"}"#)?
+    let .Some(.RateLimit(e)) = m else { assert false; return }
+    assert e.uuid == "550e8400-e29b-41d4-a716-446655440000" && e.session_id == "test-session-id"
+    let info = e.rate_limit_info
+    assert info.status == "allowed_warning" && info.resets_at == .Some(1700000000) && info.rate_limit_type == .Some("five_hour") && info.utilization == .Some(0.85)
+    assert json_bool_field(info.raw, "isUsingOverage") == .Some(false)
+}
+
+test "rate_limit_event_repro: test_rate_limit_event_rejected_parsed" {
+    let m = parse_text(r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1700003600,"rateLimitType":"seven_day","isUsingOverage":false,"overageStatus":"rejected","overageDisabledReason":"out_of_credits"},
+        "uuid":"660e8400-e29b-41d4-a716-446655440001","session_id":"test-session-id"}"#)?
+    assert m is .Some(.RateLimit(e)) && e.rate_limit_info.status == "rejected" && e.rate_limit_info.overage_status == .Some("rejected") && e.rate_limit_info.overage_disabled_reason == .Some("out_of_credits")
+}
+
+test "rate_limit_event_repro: test_rate_limit_event_minimal_fields" {
+    let m = parse_text(r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed"},"uuid":"770e8400-e29b-41d4-a716-446655440002","session_id":"test-session-id"}"#)?
+    assert m is .Some(.RateLimit(e)) && e.rate_limit_info.status == "allowed" && e.rate_limit_info.resets_at is .None && e.rate_limit_info.rate_limit_type is .None
+}
+
+test "rate_limit_event_repro: test_unknown_message_type_returns_none" {
+    assert parse_text(r#"{"type":"some_future_event_type","uuid":"880e8400-e29b-41d4-a716-446655440003","session_id":"test-session-id"}"#)? is .None
+}
+
+test "rate_limit_event_repro: test_known_message_types_still_parsed" {
+    let m = assistant_from(r#"{"type":"assistant","message":{"content":[{"type":"text","text":"hello"}],"model":"claude-sonnet-4-6-20250929"}}"#)?
+    assert m.content[0] is .Text(t) && t.text == "hello"
+}
+
+test "SystemInit reads the metadata of an init message and nothing else" {
+    let m = system_from(r#"{"type":"system","subtype":"init","uuid":"u","session_id":"s","apiKeySource":"none","claude_code_version":"2.1.358","cwd":"/w",
+        "tools":["Bash"],"mcp_servers":[{"name":"calc","status":"connected","source":"sdk"}],"model":"m","permissionMode":"default","slash_commands":[],
+        "output_style":"default","skills":[],"plugins":[],"plugin_errors":[{"plugin":"inline[0]","type":"path-not-found","message":"gone"}],"capabilities":["interrupt_receipt_v1"],"later":1}"#)?
+    let .Some(init) = m.init() else { assert false; return }
+    assert init.claude_code_version == "2.1.358" && init.api_key_source == "none" && init.permission_mode == "default"
+    assert init.mcp_servers[0].source == .Some("sdk")
+    assert init.plugin_errors is .Some(e) && e[0].kind == "path-not-found"
+    assert init.capabilities == .Some(["interrupt_receipt_v1"]) && init.agents is .None
+    assert system_from(r#"{"type":"system","subtype":"start"}"#)?.init() is .None
+}

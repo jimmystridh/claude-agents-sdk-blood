@@ -1,0 +1,334 @@
+namespace claude_agents
+
+/// The summary of a session with these entries, given as lines of JSON.
+priv fn folded(previous: Option<SessionSummary>, lines: Vec<str>) -> SessionSummary { fold_session_summary(previous, SessionKey { project_key: "p", session_id: uuid_of(1) }, objects_in(std.text.join(lines, "\n"))) }
+
+priv fn said(content: str, timestamp: str = "2024-01-01T00:00:00.000Z", more: str = "") -> str {
+    "{\"type\":\"user\",\"timestamp\":\"$timestamp\",\"message\":{\"role\":\"user\",\"content\":${if content.starts_with("[") { content.clone() } else { json_str(content).encode() }}}${if more.is_empty() { "" } else { ",$more" }}}"
+}
+
+test "session_summary: test_init_from_none" { assert folded(.None, []) == SessionSummary { session_id: uuid_of(1), modified: 0, data: json_empty_object() } }
+
+test "session_summary: test_set_once_fields_freeze" {
+    let s = folded(.None, [r#"{"type":"x","timestamp":"2024-01-01T00:00:00.000Z","cwd":"/a","isSidechain":false}"#, r#"{"type":"x","timestamp":"2024-01-01T00:00:05.000Z","cwd":"/b"}"#])
+    let expected = r#"{"created_at":1704067200000,"cwd":"/a","is_sidechain":false}"#
+    assert same_json(s.data, expected)?
+    assert same_json(folded(.Some(s), [r#"{"type":"x","timestamp":"2024-01-02T00:00:00.000Z","cwd":"/c","isSidechain":true}"#]).data, expected)?
+}
+
+test "session_summary: test_last_wins_overwrite" {
+    let s = folded(.None, [r#"{"type":"x","timestamp":"2024-01-01T00:00:00Z","customTitle":"t1","gitBranch":"main"}"#, r#"{"type":"x","timestamp":"2024-01-01T00:00:01Z","customTitle":"t2"}"#])
+    assert text_at(s.data, "custom_title") == "t2"
+    assert text_at(s.data, "git_branch") == "main"
+    let next = folded(.Some(s), [r#"{"type":"x","aiTitle":"ai","lastPrompt":"lp","summary":"sm","gitBranch":"dev"}"#]).data
+    for (key, text) in [("custom_title", "t2"), ("ai_title", "ai"), ("last_prompt", "lp"), ("summary_hint", "sm"), ("git_branch", "dev")] { assert text_at(next, key) == text }
+}
+
+test "session_summary: test_mtime_not_derived_from_entries" {
+    assert folded(.None, [r#"{"type":"x","timestamp":"2024-01-01T00:00:05.000Z"}"#, r#"{"type":"x","timestamp":"2024-01-01T00:00:01.000Z"}"#]).modified == 0
+    let previous = SessionSummary { session_id: uuid_of(1), modified: 42, data: json_empty_object() }
+    assert folded(.Some(previous), [r#"{"type":"x","timestamp":"2024-01-01T00:00:10.000Z"}"#]).modified == 42
+}
+
+test "session_summary: test_tag_set_and_clear" {
+    let s = folded(.None, [r#"{"type":"tag","tag":"wip"}"#])
+    assert text_at(s.data, "tag") == "wip"
+    assert json_member(folded(.Some(s.clone()), [r#"{"type":"tag","tag":""}"#]).data, "tag").is_none()
+    assert text_at(folded(.Some(s), [r#"{"type":"user","tag":"ignored"}"#]).data, "tag") == "wip"
+}
+
+test "session_summary: test_sidechain_from_first_entry" { assert json_bool_field(folded(.None, [r#"{"type":"x","timestamp":"2024-01-01T00:00:00Z","isSidechain":true}"#]).data, "is_sidechain") == .Some(true) }
+
+test "session_summary: test_sidechain_latched_when_first_entry_lacks_timestamp" {
+    let s = folded(.None, [r#"{"type":"user","isSidechain":true}"#, r#"{"type":"x","timestamp":"2024-01-01T00:00:00Z"}"#])
+    assert json_bool_field(s.data, "is_sidechain") == .Some(true)
+    assert json_i64_field(s.data, "created_at") == .Some(1_704_067_200_000)
+}
+
+test "session_summary: test_first_prompt_skips_meta_tool_result_and_compact" {
+    let s = folded(.None, [
+        said("ignored meta", "2024-01-01T00:00:00.000Z", "\"isMeta\":true"), said("ignored compact", "2024-01-01T00:00:00.000Z", "\"isCompactSummary\":true"),
+        said(r#"[{"type":"tool_result","tool_use_id":"x","content":"res"}]"#), said("real first"), said("not me"),
+    ])
+    assert text_at(s.data, "first_prompt") == "real first"
+    assert json_bool_field(s.data, "first_prompt_locked") == .Some(true)
+}
+
+test "session_summary: test_first_prompt_command_fallback" {
+    let s = folded(.None, [said("<command-name>/init</command-name> stuff"), said("<command-name>/second</command-name>")])
+    assert json_bool_field(s.data, "first_prompt_locked") != .Some(true)
+    assert text_at(s.data, "command_fallback") == "/init"
+    let next = folded(.Some(s), [said("now real")])
+    assert text_at(next.data, "first_prompt") == "now real"
+    assert json_bool_field(next.data, "first_prompt_locked") == .Some(true)
+}
+
+test "session_summary: test_first_prompt_skip_pattern" { assert text_at(folded(.None, [said("<local-command-stdout> some output"), said("hello")]).data, "first_prompt") == "hello" }
+
+test "session_summary: test_first_prompt_truncated" { assert text_at(folded(.None, [said("x".repeat(300))]).data, "first_prompt") == "${"x".repeat(200)}…" }
+
+test "session_summary: test_prev_is_not_mutated" {
+    let previous = SessionSummary { session_id: "a", modified: 5, data: json_empty_object() }
+    let next = folded(.Some(previous.clone()), [r#"{"type":"x","customTitle":"t"}"#])
+    assert next.session_id == "a"
+    assert previous == SessionSummary { session_id: "a", modified: 5, data: json_empty_object() }
+}
+
+priv fn summary_of(data: str, modified: i64 = 1) -> SessionSummary fails { std.json.Bad } { SessionSummary { session_id: "s", modified, data: value(data)? } }
+
+test "session_summary: test_sidechain_returns_none" { assert info_from_summary(summary_of(r#"{"is_sidechain":true,"custom_title":"t"}"#)?, .None).is_none() }
+
+test "session_summary: test_empty_summary_returns_none" { assert info_from_summary(summary_of("{}")?, .None).is_none() }
+
+test "session_summary: test_precedence_chain" {
+    let data = value(r#"{"first_prompt":"fp","first_prompt_locked":true,"command_fallback":"/cmd","summary_hint":"sh","last_prompt":"lp","ai_title":"ai","custom_title":"ct"}"#)?
+    let steps: Vec<(str, str, Option<str>)> = [("", "ct", .Some("ct")), ("custom_title", "ai", .Some("ai")), ("ai_title", "lp", .None), ("last_prompt", "sh", .None), ("summary_hint", "fp", .None)]
+    for (dropped, summary, title) in steps {
+        data = json_without(data, dropped)
+        let info = info_from_summary(SessionSummary { session_id: "s", modified: 1, data: data.clone() }, .None)
+        assert info is .Some(_)
+        if info is .Some(i) {
+            assert i.summary == summary
+            assert i.custom_title == title
+            assert i.first_prompt == .Some("fp")
+        }
+    }
+    let info = info_from_summary(SessionSummary { session_id: "s", modified: 1, data: json_with(data, "first_prompt_locked", json_bool(false)) }, .None)
+    assert info is .Some(_)
+    if info is .Some(i) {
+        assert i.summary == "/cmd"
+        assert i.first_prompt == .Some("/cmd")
+    }
+}
+
+test "session_summary: test_cwd_fallback_to_project_path" {
+    let cases: Vec<(str, str)> = [(r#"{"custom_title":"t"}"#, "/proj"), (r#"{"custom_title":"t","cwd":"/own"}"#, "/own")]
+    for (data, cwd) in cases {
+        let info = info_from_summary(summary_of(data)?, .Some("/proj"))
+        assert info is .Some(_)
+        if info is .Some(i) { assert i.cwd == .Some(cwd.clone()) }
+    }
+}
+
+test "session_summary: test_field_passthrough" {
+    let info = info_from_summary(summary_of(r#"{"custom_title":"t","git_branch":"main","tag":"wip","created_at":50}"#, 99)?, .None)
+    assert info == .Some(SessionInfo { session_id: "s", summary: "t", last_modified: 99, file_size: .None, custom_title: .Some("t"), git_branch: .Some("main"), tag: .Some("wip"), created_at: .Some(50) })
+}
+
+priv fn summary_data(summaries: Vec<SessionSummary>, id: str) -> std.json.Value {
+    for s in summaries { if s.session_id == id { return s.data.clone() } }
+    .Null
+}
+
+test "session_summary: test_tracks_appends" {
+    provide { IsolatedStore } {
+        let a = SessionKey { project_key: "p", session_id: "a" }
+        SessionStore.append(a, objects_in(said("hello a")))?
+        SessionStore.append(a, objects_in(r#"{"type":"x","customTitle":"Title A"}"#))?
+        SessionStore.append(SessionKey { project_key: "p", session_id: "b" }, objects_in(said("hello b")))?
+        let summaries = SessionStore.list_session_summaries("p")?
+        assert summaries.len() == 2
+        assert text_at(summary_data(summaries, "a"), "custom_title") == "Title A"
+        assert text_at(summary_data(summaries, "a"), "first_prompt") == "hello a"
+        assert text_at(summary_data(summaries, "b"), "first_prompt") == "hello b"
+    }
+}
+
+test "session_summary: test_subpath_appends_ignored" {
+    provide { IsolatedStore } {
+        let main = SessionKey { project_key: "p", session_id: "m" }
+        SessionStore.append(main, objects_in(said("main prompt")))?
+        SessionStore.append(subagent_of(main, "agent-1"), objects_in("${said("sub prompt")}\n{\"type\":\"x\",\"customTitle\":\"sub\"}"))?
+        let summaries = SessionStore.list_session_summaries("p")?
+        assert summaries.len() == 1
+        assert text_at(summaries[0].data, "first_prompt") == "main prompt"
+        assert json_member(summaries[0].data, "custom_title").is_none()
+    }
+}
+
+test "session_summary: test_delete_drops_summary" {
+    provide { IsolatedStore } {
+        let key = SessionKey { project_key: "p", session_id: "x" }
+        SessionStore.append(key, objects_in(said("hi")))?
+        assert SessionStore.list_session_summaries("p")?.len() == 1
+        SessionStore.delete(key)?
+        assert SessionStore.list_session_summaries("p")?.is_empty()
+    }
+}
+
+test "session_summary: test_project_isolation" {
+    provide { IsolatedStore } {
+        for project in ["A", "B"] { SessionStore.append(SessionKey { project_key: project.clone(), session_id: "s" }, objects_in(said(project)))? }
+        assert SessionStore.list_session_summaries("A")?.len() == 1
+        assert SessionStore.list_session_summaries("B")?.len() == 1
+        assert SessionStore.list_session_summaries("C")?.is_empty()
+    }
+}
+
+/// The sessions of the test project in the store, newest first.
+priv fn stored(limit: Option<u64> = .None, offset: u64 = 0) -> Vec<SessionInfo> needs { SessionStore, std.sys.Fs, std.tasks.Tasks } fails { Error } { list_stored_sessions(.Some(STORE_DIR.clone()), limit, offset)? }
+
+test "session_summary: test_fast_path_skips_load" {
+    provide { IsolatedStore } {
+        put(1, [said("first a", "2024-01-01T00:00:00Z", "\"cwd\":\"/workspace/project\"")])?
+        put(2, [said("first b", "2024-01-02T00:00:00Z", "\"cwd\":\"/workspace/project\"")])?
+        provide { WatchedStore(StoreRules { failing: [uuid_of(1), uuid_of(2)] }) } {
+            let sessions = stored()?
+            assert session_ids(sessions) == [uuid_of(2), uuid_of(1)]
+            assert sessions[0].summary == "first b"
+            assert sessions[1].first_prompt == .Some("first a")
+            assert StoreWatch.loaded().is_empty()
+        }
+    }
+}
+
+priv const SIDECHAIN: str = r#"{"type":"user","timestamp":"2024-01-01T00:00:00Z","isSidechain":true,"message":{"content":"x"}}"#
+
+test "session_summary: test_fast_path_filters_sidechain_and_empty" {
+    provide { IsolatedStore } {
+        put(1, [said("hello")])?
+        put(2, [SIDECHAIN.clone()])?
+        put(3, [r#"{"type":"x","timestamp":"2024-01-01T00:00:00Z"}"#])?
+        assert session_ids(stored()?) == [uuid_of(1)]
+    }
+}
+
+test "session_summary: test_fast_path_limit_offset" {
+    provide { IsolatedStore } {
+        for i in 0..5 { put(i, [said("p$i", "2024-01-0${i + 1}T00:00:00Z")])? }
+        assert session_ids(stored(.Some(2), 1)?) == [uuid_of(3), uuid_of(2)]
+    }
+}
+
+test "session_summary: test_not_implemented_falls_back_to_load" {
+    provide { IsolatedStore } {
+        put(1, [said("hi")])?
+        provide { WatchedStore(StoreRules { summaries: .NotSupported }) } {
+            let sessions = stored()?
+            assert sessions.len() == 1
+            assert sessions[0].summary == "hi"
+            assert StoreWatch.loaded() == [uuid_of(1)]
+        }
+    }
+}
+
+test "session_summary: test_mixed_sessions_gap_filled" {
+    provide { IsolatedStore } {
+        put(1, [said("has sidecar", "2024-01-02T00:00:00Z")])?
+        put(2, [said("no sidecar", "2024-01-01T00:00:00Z")])?
+        provide { WatchedStore(StoreRules { summaries: .Only { ids: [uuid_of(1)] } }) } {
+            let sessions = stored()?
+            assert session_ids(sessions) == [uuid_of(2), uuid_of(1)]
+            assert sessions[0].summary == "no sidecar"
+            assert sessions[1].summary == "has sidecar"
+            assert StoreWatch.loaded() == [uuid_of(2)]
+        }
+    }
+}
+
+test "session_summary: test_gap_fill_load_bounded_by_limit" {
+    provide { IsolatedStore } {
+        for i in 1..=5 { put(i, [said("without $i")])? }
+        put(9, [said("with")])?
+        provide { WatchedStore(StoreRules { summaries: .Only { ids: [uuid_of(9)] } }) } {
+            let page = stored(.Some(2))?
+            assert page.len() == 2
+            assert page[0].session_id == uuid_of(9)
+            assert StoreWatch.loaded().len() == 1
+        }
+    }
+}
+
+test "session_summary: test_sidechain_summary_does_not_consume_page_slot" {
+    provide { IsolatedStore } {
+        put(3, [said("real 2")])?
+        put(2, [said("real 1")])?
+        put(1, [SIDECHAIN.clone()])?
+        assert session_ids(stored(.Some(2))?) == [uuid_of(2), uuid_of(3)]
+    }
+}
+
+test "session_summary: test_stale_sidecar_triggers_gap_fill" {
+    let stale: i64 = 1_704_067_260_000
+    let old = SessionSummary { session_id: uuid_of(1), modified: stale, data: value(r#"{"custom_title":"old","first_prompt":"old prompt","first_prompt_locked":true,"created_at":1704067260000}"#)? }
+    provide { IsolatedStore } {
+        put(1, [said("fresh prompt", "2024-01-02T00:00:00Z"), r#"{"type":"x","timestamp":"2024-01-02T00:01:00Z","customTitle":"fresh"}"#])?
+        provide { WatchedStore(StoreRules { summaries: .Instead { summaries: [old] } }) } {
+            let kept = SessionStore.list_sessions(store_key(1).project_key)?
+            assert kept[0].modified > stale
+            let sessions = stored()?
+            assert sessions.len() == 1
+            assert sessions[0].session_id == uuid_of(1)
+            assert sessions[0].custom_title == .Some("fresh")
+            assert sessions[0].summary == "fresh"
+            assert sessions[0].last_modified >= 1_704_153_660_000
+            assert StoreWatch.loaded() == [uuid_of(1)]
+        }
+    }
+}
+
+test "session_summary: test_fresh_sidecar_with_storage_newer_mtime_not_gap_filled" {
+    let written: i64 = 1_704_067_200_000
+    let kept_at: i64 = written + 250
+    provide { IsolatedStore } {
+        put(1, [said("fresh prompt"), r#"{"type":"x","timestamp":"2024-01-01T00:00:00.000Z","customTitle":"fresh"}"#])?
+        provide { WatchedStore(StoreRules { modified: .Some(kept_at) }) } {
+            let project = store_key(1).project_key
+            assert SessionStore.list_sessions(project)?[0].modified == kept_at
+            assert SessionStore.list_session_summaries(project)?[0].modified == kept_at
+            let sessions = stored()?
+            assert sessions.len() == 1
+            assert sessions[0].session_id == uuid_of(1)
+            assert sessions[0].summary == "fresh"
+            assert sessions[0].last_modified == kept_at
+            assert StoreWatch.loaded().is_empty()
+        }
+    }
+}
+
+test "session_summary: test_summary_without_listing_is_dropped" {
+    provide { IsolatedStore } {
+        put(1, [said("real")])?
+        put(2, [said("ghost")])?
+        provide { WatchedStore(StoreRules { unlisted: [uuid_of(2)] }) } { assert session_ids(stored()?) == [uuid_of(1)] }
+    }
+}
+
+test "session_summary: test_gap_fill_bounded_concurrency" {
+    provide { IsolatedStore } {
+        for i in 0..2 * LOADS_AT_ONCE { put(i, [said("p$i")])? }
+        provide { WatchedStore(StoreRules { summaries: .Only { ids: [] }, gate: LOADS_AT_ONCE }) } {
+            assert stored()?.len() == 2 * LOADS_AT_ONCE
+            assert StoreWatch.most_at_once() == LOADS_AT_ONCE
+        }
+    }
+}
+
+/// What both ways to learn about a session say: from its summary, folded in two steps, and from its
+/// transcript.
+priv fn both_infos(lines: Vec<str>, first: u64, project_path: str) -> (Option<SessionInfo>, Option<SessionInfo>) {
+    let summary = folded(.Some(folded(.None, lines.slice(0, first))), lines.slice(first, lines.len()))
+    let from_transcript = info_from_entries(uuid_of(1), objects_in(std.text.join(lines, "\n")), summary.modified, project_path)
+    if from_transcript is .Some(i) {
+        let without_size = i.clone()
+        without_size.file_size = .None
+        from_transcript = .Some(without_size)
+    }
+    (info_from_summary(summary, .Some(project_path.clone())), from_transcript)
+}
+
+test "session_summary: test_incremental_equals_batch" {
+    let (summary, transcript) = both_infos([
+        said("<command-name>/clear</command-name>", "2024-01-01T00:00:00.000Z", "\"cwd\":\"/work\",\"gitBranch\":\"main\""), said("ignored", "2024-01-01T00:00:01.000Z", "\"isMeta\":true"), said("real prompt here", "2024-01-01T00:00:02.000Z"),
+        r#"{"type":"assistant","timestamp":"2024-01-01T00:00:03.000Z","message":{"content":[{"type":"text","text":"ok"}]}}"#, r#"{"type":"x","timestamp":"2024-01-01T00:00:04.000Z","aiTitle":"AI Named"}"#,
+        r#"{"type":"tag","timestamp":"2024-01-01T00:00:05.000Z","tag":"wip"}"#, r#"{"type":"x","timestamp":"2024-01-01T00:00:06.000Z","customTitle":"User Named","gitBranch":"feature"}"#,
+    ], 3, "/work")
+    assert summary is .Some(_)
+    assert summary == transcript
+}
+
+test "session_summary: test_parity_first_prompt_only" {
+    let (summary, transcript) = both_infos([said("just a prompt", "2024-02-01T00:00:00.000Z", "\"cwd\":\"/w\"")], 1, "/w")
+    assert summary is .Some(_)
+    assert summary == transcript
+}

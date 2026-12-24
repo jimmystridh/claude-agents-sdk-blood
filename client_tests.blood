@@ -1,0 +1,120 @@
+namespace claude_agents
+
+test "a failure can be caught around query" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Callbacks.Silent, KeptNotes, SessionStore.Memory, ScriptedCli([.Break(.Connection { message: "gone" })], answer_text("{}")) } {
+        let text = try {
+            query("Hi", Options {}) { mut run => { while run.receive()? is .Some(_) {} } }?
+            "none"
+        } catch { e => e.text() }
+        assert text == "gone"
+    }
+}
+
+test "client: test_query_single_prompt" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Callbacks.Silent, KeptNotes } {
+        let played = play([says("4")], Options {}, "What is 2+2?")
+        assert played.failure.is_none()
+        assert kinds(played.messages) == ["assistant"]
+        if played.messages[0] is .Assistant(m) { assert text_blocks(m) == ["4"] }
+        assert dig(played.sent[1], "message.content") == json_str("What is 2+2?")
+    }
+}
+
+test "client: test_query_with_options" {
+    let options = Options { allowed_tools: ["Read", "Write"], system_prompt: .Some(.Text("You are helpful")), permission_mode: .Some(.AcceptEdits), max_turns: .Some(5) }
+    provide { std.sys.Host, std.tasks.PoolTasks, Callbacks.Silent, KeptNotes } {
+        let played = play([says("Hello!")], options, "Hi")
+        assert dig(played.sent[1], "message.content") == json_str("Hi")
+        assert played.options.allowed_tools == ["Read", "Write"]
+        assert played.options.system_prompt == .Some(.Text("You are helpful"))
+        assert played.options.permission_mode == .Some(.AcceptEdits)
+        assert played.options.max_turns == .Some(5)
+    }
+}
+
+test "client: test_query_with_cwd" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Callbacks.Silent, KeptNotes } {
+        let played = play([says("Done"), .Say(RESULT.clone())], Options { cwd: .Some("/custom/path") }, "test")
+        assert dig(played.sent[1], "message.content") == json_str("test")
+        assert played.options.cwd == .Some("/custom/path")
+    }
+}
+
+/// How many seconds a session waits for a CLI that never answers `initialize`.
+priv fn seconds_to_give_up(environment: Vec<(str, str)>) -> u64 needs { std.sys.Host, std.tasks.Tasks } {
+    let waited: u64 = 0
+    provide { std.Log.Null, Callbacks.Silent, KeptNotes, std.sys.Env.Fixed(only_env(environment)), std.sys.Clock.Test } {
+        provide { SessionStore.Memory, ScriptedCli([], "") } {
+            let opened = try open_and_leave(Options {})
+            waited = if text_of_failure(opened) == "Control request timeout: initialize" { std.sys.Clock.now() / 1_000_000_000 } else { 0 }
+        }
+    }
+    waited
+}
+
+test "client: test_query_passes_initialize_timeout_from_env" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert seconds_to_give_up([("CLAUDE_CODE_STREAM_CLOSE_TIMEOUT", "120000")]) == 120 }
+}
+
+test "client: test_query_uses_default_initialize_timeout" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert seconds_to_give_up([]) == 60 }
+}
+
+test "client: test_query_passes_system_prompt_snapshot" {
+    let cases: Vec<(SystemPrompt, Option<bool>)> = [
+        (.Custom { prompt: "Be helpful", snapshot: .Some(false) }, .Some(false)),
+        (.ClaudeCode { snapshot: .Some(true) }, .Some(true)),
+        (.ClaudeCode {}, .None),
+        (.File { path: "/p.md" }, .None),
+        (.Text("Be helpful"), .None),
+    ]
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for (system_prompt, expected) in cases {
+            assert json_bool_field(initialized(Options { system_prompt: .Some(system_prompt.clone()) })?, "systemPromptSnapshot") == expected
+        }
+    }
+}
+
+test "client: test_string_prompt_spawns_wait_for_result_as_task" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Callbacks.Silent, KeptNotes, SessionStore.Memory, ScriptedCli([.Say(ASSISTANT.clone()), .AwaitNote("read"), .Say(RESULT.clone()), .AwaitEnd], answer_text("{}")) } {
+        query("test", with_hook()) { mut run => {
+            assert run.receive()? is .Some(.Assistant(_))
+            assert ScriptControl.closed_at().is_none()
+            Notes.note("read")
+            assert run.receive()? is .Some(.Result(_))
+        } }?
+    }
+}
+
+test "client: test_connect_sends_snapshot" {
+    let cases: Vec<(SystemPrompt, bool)> = [(.Custom { prompt: "Be helpful", snapshot: .Some(false) }, false), (.ClaudeCode { snapshot: .Some(true) }, true)]
+    for (system_prompt, expected) in cases {
+        provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Callbacks.Silent, KeptNotes, SessionStore.Memory, ScriptedCli([], answer_text("{}")) } {
+            open_and_leave(Options { system_prompt: .Some(system_prompt.clone()) })?
+            assert dig(requests_sent()[0], "systemPromptSnapshot") == json_bool(expected)
+        }
+    }
+}
+
+test "client: test_connect_omits_snapshot_when_unset" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Callbacks.Silent, KeptNotes, SessionStore.Memory, ScriptedCli([], answer_text("{}")) } {
+        open_and_leave(Options { system_prompt: .Some(.ClaudeCode {}) })?
+        assert json_member(requests_sent()[0], "systemPromptSnapshot").is_none()
+    }
+}
+
+test "what comes in during a request is read afterwards, in order" {
+    let steps: Vec<Step> = [.Await("\"subtype\":\"interrupt\""), says("one"), says("two"), says("three"), answered(), says("four"), .Say(RESULT.clone())]
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Callbacks.Silent, KeptNotes, SessionStore.Memory, ScriptedCli(steps, answer_text("{}")) } {
+        with_client(Options {}) { mut client => {
+            client.query("Count")?
+            client.interrupt()?
+            let texts: Vec<str> = []
+            while client.receive()? is .Some(message) {
+                if message is .Assistant(m) { texts.push(m.text()) }
+                if message is .Result(_) { break }
+            }
+            assert texts == ["one", "two", "three", "four"]
+        } }?
+    }
+}

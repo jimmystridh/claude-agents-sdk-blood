@@ -1,0 +1,69 @@
+namespace claude_agents
+
+/// How many entries go to the store in one `append` at most.
+priv const LARGEST_BATCH: u64 = 500
+/// A batch is also full at this many bytes of JSON.
+priv const LARGEST_BATCH_BYTES: u64 = 1_048_576
+
+/// Copies a session of Claude Code from disk to the store, with its subagents: to move sessions to a
+/// new store, or to catch one up after a `SystemMessage.MirrorError`.
+///
+/// The keys are those the live copy would have had, so the session can be resumed from its own
+/// directory. Without a `directory` every project is searched. A store that takes an entry's `uuid`
+/// as its identity can be given the same session again.
+pub fn import_session(session_id: str, directory: Option<str> = .None, include_subagents: bool = true, batch_size: u64 = LARGEST_BATCH) needs { SessionStore, std.sys.Fs, std.sys.Env, Worktrees } fails { Error } {
+    check_session_id(session_id)?
+    let .Some(file) = find_session_file(session_id, directory) else { fail .SessionNotFound { message: "Session $session_id not found" } }
+    let flavor = std.path.host_flavor()
+    let project = std.path.file_name_in(flavor, std.path.parent_in(flavor, file) ?? "") ?? ""
+    let size = if batch_size == 0 { LARGEST_BATCH } else { batch_size }
+    import_file(file, SessionKey { project_key: project.clone(), session_id: session_id.clone() }, size)?
+    if !include_subagents { return }
+    let session_folder = without_jsonl(file)
+    for transcript in jsonl_files(std.path.join(session_folder, "subagents")) {
+        let below = std.path.relative_in(flavor, session_folder, transcript).replace("\\", "/")
+        let key = SessionKey { project_key: project.clone(), session_id: session_id.clone(), subpath: .Some(without_jsonl(below)) }
+        import_file(transcript, key, size)?
+        // The transcript itself lacks this. A live copy has it as an entry, and resuming needs it.
+        if read_agent_metadata(transcript) is .Some(about) { append_stored(key, [json_with(about, "type", json_str("agent_metadata"))])? }
+    }
+}
+
+/// Copies one transcript, reading no more of it at a time than a batch.
+priv fn import_file(file: str, key: SessionKey, batch_size: u64) needs { SessionStore, std.sys.Fs } fails { Error } {
+    let fd = std.sys.Fs.open(file, .Read) catch { e => fail file_failure(e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let framer = LineFramer.new()
+    let batch = ImportBatch { key: key.clone(), size: batch_size }
+    let at: u64 = 0
+    loop {
+        let read = std.sys.Fs.read_at(fd, at, END_LENGTH, mut framer.pending) catch { e => fail file_failure(e) }
+        at += read
+        while LineFramer.next_line(mut framer) is .Some(line) { batch.take(line)? }
+        if read == 0 { break }
+    }
+    batch.take(LineFramer.take_rest(mut framer))?
+    batch.hand_in()?
+}
+
+priv struct ImportBatch { key: SessionKey, size: u64, entries: Vec<std.json.Value> = [], bytes: u64 = 0 }
+
+/// Adds the entry on a line, if it holds one, and hands the batch in when that fills it.
+priv fn ImportBatch.take(mut b: ImportBatch, line: std.bytes.Bytes) needs { SessionStore } fails { Error } {
+    let text = std.text.from_utf8_lossy(line)
+    if text.trim().is_empty() { return }
+    let parsed = try std.json.Value.parse(text)
+    match parsed {
+        .Ok(entry) => b.entries.push(entry.clone()),
+        .Err(bad) => fail .JsonDecode { line: text, reason: "expected ${bad.expected} at byte ${bad.at}" },
+    }
+    b.bytes += line.len()
+    if b.entries.len() >= b.size || b.bytes >= LARGEST_BATCH_BYTES { b.hand_in()? }
+}
+
+priv fn ImportBatch.hand_in(mut b: ImportBatch) needs { SessionStore } fails { Error } {
+    if b.entries.is_empty() { return }
+    append_stored(b.key, b.entries)?
+    b.entries = []
+    b.bytes = 0
+}

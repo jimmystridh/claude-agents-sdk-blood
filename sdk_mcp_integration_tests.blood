@@ -1,0 +1,672 @@
+namespace claude_agents
+
+priv const PNG_DATA: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAACXBIWXMAAAsTAAALEwEAmpwYAAAADElEQVR4nGNgYGAAAAAEAAFdVSEcAAAAAElFTkSuQmCC"
+
+/// The tools of these tests. Each call is noted as "name arguments".
+priv layer TestTools: Callbacks needs { Notes, std.sys.Clock, std.tasks.Tasks } {
+    fn call_tool(_server: str, tool: str, arguments: std.json.Value) -> ToolOutput fails { CallbackError } {
+        Notes.note("$tool ${arguments.encode()}")
+        match tool {
+            "echo" => ToolOutput.text(text_at(arguments, "text")),
+            "slow" => {
+                wait_for_note("release")
+                ToolOutput.text("slow done")
+            },
+            "sleepy" => {
+                let slept = try std.tasks.sleep(std.time.seconds(30))
+                Notes.note(if slept.is_err() { "cancelled" } else { "finished" })
+                ToolOutput {}
+            },
+            "rendezvous" => {
+                wait_for_note(r#"rendezvous {"tag":"a"}"#)
+                wait_for_note(r#"rendezvous {"tag":"b"}"#)
+                ToolOutput.text(text_at(arguments, "tag"))
+            },
+            "greet_user" => ToolOutput.text("Hello, ${text_at(arguments, "name")}!"),
+            "add_numbers" => ToolOutput.text("The sum is ${number_at(arguments, "a") + number_at(arguments, "b")}"),
+            "multiply" => ToolOutput.text("Product: ${number_at(arguments, "a") * number_at(arguments, "b")}"),
+            "divide" => if number_at(arguments, "b") == 0 { ToolOutput.error("Division by zero") } else { ToolOutput.text("${number_at(arguments, "a") / number_at(arguments, "b")}") },
+            "generate_chart" => ToolOutput { content: [.Text("Generated chart: ${text_at(arguments, "title")}"), .Image { data: PNG_DATA.clone(), mime_type: "image/png" }] },
+            "get_resource" => ToolOutput { content: [.ResourceLink { name: .Some("My Document"), uri: json_str_field(arguments, "url"), description: .Some("A test document") }] },
+            "get_embedded" => ToolOutput { content: [.Resource { uri: "file:///test.txt", text: .Some("File contents here") }] },
+            "get_binary" => ToolOutput { content: [.Resource { uri: "file:///image.png" }] },
+            "get_mixed" => ToolOutput { content: [
+                .Text("Here is the document:"), .Image { data: PNG_DATA.clone(), mime_type: "image/png" },
+                .ResourceLink { name: .Some("Report"), uri: .Some("https://example.com/report") },
+            ] },
+            "fail" => fail CallbackError { message: "Expected error" },
+            _ => ToolOutput.text("OK"),
+        }
+    }
+}
+
+priv fn number_at(v: std.json.Value, key: str) -> i64 { json_i64_field(v, key) ?? 0 }
+
+/// Waits for a note without noticing a cancellation.
+priv fn wait_for_note(text: str) needs { Notes, std.sys.Clock } { while !Notes.notes().contains(text) { std.sys.Clock.sleep(std.time.millis(1)) } }
+
+priv fn a_tool(name: str, arguments: Vec<(str, InputType)> = []) -> SdkMcpTool { SdkMcpTool { name: name.clone(), description: "$name tool", input_schema: input_schema(arguments) } }
+
+priv fn tool_server(tools: Vec<SdkMcpTool>) -> McpServerConfig { .Sdk(SdkMcpServer { name: "srv", tools: tools.clone() }) }
+
+priv fn rpc_text(id: str, method: str, params: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}" }
+
+priv const HANDSHAKE: str = r#"{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test-client","version":"0.0.0"}}"#
+
+priv fn call_text(id: str, tool: str, arguments: str = "{}") -> str { rpc_text(id, "tools/call", "{\"name\":\"$tool\",\"arguments\":$arguments}") }
+
+/// The CLI passes this message on to the server `srv` as control request `id`.
+priv fn to_server(id: str, message: str, server: str = "srv") -> Step { .Say("{\"type\":\"control_request\",\"request_id\":\"$id\",\"request\":{\"subtype\":\"mcp_message\",\"server_name\":\"$server\",\"message\":$message}}") }
+
+/// The CLI has the reply to control request `id`.
+priv fn reply_to_request(id: str) -> Step { .Await("\"request_id\":\"$id\"") }
+
+/// The replies to the CLI's messages by control request, and what was logged and noted meanwhile.
+priv struct Served {
+    replies: Map<str, std.json.Value>
+    /// The control requests answered, in order.
+    order: Vec<str>
+    warnings: Vec<str>
+    notes: Vec<str>
+}
+
+pub fn Served.reply(s: Served, id: str) -> std.json.Value { s.replies.lookup(id) ?? .Null }
+
+/// Runs a session with one server for as long as the script lasts. The CLI opens the server first.
+priv fn serve_script(server: McpServerConfig, steps: Vec<Step>) -> Served needs { std.sys.Host, std.tasks.Tasks } fails { Error } {
+    provide { KeptNotes } {
+        provide { TestLog, TestTools } { run_script(server, steps)? }
+    }
+}
+
+priv fn run_script(server: McpServerConfig, steps: Vec<Step>) -> Served needs { std.sys.Host, std.tasks.Tasks, std.Log, TestLogControl, Callbacks, Notes } fails { Error } {
+    let script = in_order([[to_server("open", rpc_text("0", "initialize", HANDSHAKE)), reply_to_request("open"), to_server("ready", r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)], steps.clone(), [.Exit]])
+    let servers: Map<str, McpServerConfig> = Map.new()
+    servers.insert("srv", server.clone())
+    let replies: Map<str, std.json.Value> = Map.new()
+    let order: Vec<str> = []
+    provide { SessionStore.Memory, ScriptedCli(move script, answer_text("{}")) } {
+        with_client(Options { mcp_servers: .Named(servers) }) { mut client => { while client.receive()? is .Some(_) {} } }?
+        for sent in of_type(ScriptControl.sent(), "control_response") {
+            let id = json_str_field(dig(sent, "response"), "request_id") ?? ""
+            order.push(id.clone())
+            replies.insert(id, dig(sent, "response.response.mcp_response"))
+        }
+    }
+    Served { replies, order, warnings: warnings(), notes: Notes.notes() }
+}
+
+/// Sends the messages one after the other, and gives the reply to each.
+priv fn serve(server: McpServerConfig, messages: Vec<str>) -> Vec<std.json.Value> needs { std.sys.Host, std.tasks.Tasks } fails { Error } {
+    let served = serve_script(server, one_by_one(messages))?
+    [served.reply("m$i") for i in 0..messages.len()]
+}
+
+priv fn one_by_one(messages: Vec<str>) -> Vec<Step> {
+    let steps: Vec<Step> = []
+    for i in 0..messages.len() {
+        steps.push(to_server("m$i", messages[i]))
+        steps.push(reply_to_request("m$i"))
+    }
+    steps
+}
+
+priv fn listed_tools(server: McpServerConfig) -> Vec<std.json.Value> needs { std.sys.Host, std.tasks.Tasks } fails { Error } {
+    json_items(dig(serve(server, [rpc_text("1", "tools/list", "{}")])?[0], "result.tools"))
+}
+
+/// Calls the only tool of a server, and gives the result.
+priv fn call_result(tool: SdkMcpTool, arguments: str = "{}") -> std.json.Value needs { std.sys.Host, std.tasks.Tasks } fails { Error } {
+    dig(serve(tool_server([tool.clone()]), [call_text("1", tool.name, arguments)])?[0], "result")
+}
+
+priv fn result_words(result: std.json.Value) -> Vec<str> { [text_at(block, "text") for block in json_items(dig(result, "content")) if json_str_field(block, "type") == .Some("text")] }
+
+test "sdk_mcp_integration: test_server_creation" {
+    let server = SdkMcpServer { name: "test-server", version: "2.0.0", tools: [] }
+    assert server.name == "test-server"
+    assert server.version == "2.0.0"
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert listed_tools(.Sdk(server))?.is_empty() }
+}
+
+test "sdk_mcp_integration: test_tool_creation" {
+    let echo = SdkMcpTool { name: "echo", description: "Echo input", input_schema: input_schema([("text", .Text)]) }
+    assert echo.name == "echo"
+    assert echo.description == "Echo input"
+    assert same_json(echo.input_schema, r#"{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}"#)?
+    assert echo.annotations.is_none()
+    provide { std.sys.Host, std.tasks.PoolTasks, KeptNotes } {
+        provide { TestTools } { assert Callbacks.call_tool("srv", "echo", value(r#"{"text":"test"}"#)?)? == ToolOutput.text("test") }
+    }
+}
+
+test "sdk_mcp_integration: test_mixed_servers" {
+    let servers: Map<str, McpServerConfig> = Map.new()
+    servers.insert("sdk", tool_server([a_tool("sdk_tool")]))
+    servers.insert("external", .Stdio { command: "echo", args: ["test"] })
+    let options = Options { mcp_servers: .Named(servers) }
+    provide { std.sys.Host } {
+        let config = value(two_argument_value(command_for(options)?, "--mcp-config"))?
+        assert dig(config, "mcpServers.sdk.type") == json_str("sdk")
+        assert dig(config, "mcpServers.external.type") == json_str("stdio")
+        assert dig(config, "mcpServers.external.command") == json_str("echo")
+    }
+}
+
+test "sdk_mcp_integration: test_initialize_reports_real_server_info_and_capabilities" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let result = dig(serve(.Sdk(SdkMcpServer { name: "hello", version: "3.2.1", tools: [a_tool("noop")] }), [rpc_text("1", "initialize", HANDSHAKE)])?[0], "result")
+        assert dig(result, "serverInfo.name") == json_str("hello")
+        assert dig(result, "serverInfo.version") == json_str("3.2.1")
+        assert dig(result, "protocolVersion") == json_str("2025-06-18")
+        assert dig(result, "capabilities.tools").is_object()
+    }
+}
+
+test "sdk_mcp_integration: test_initialized_notification_gets_no_jsonrpc_reply" {
+    let notification = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+    provide { std.Log.Null } { assert answer_rpc(SdkMcpServer { name: "srv" }, value(notification)?) is .Quiet }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let replies = serve(tool_server([]), [notification, rpc_text("1", "tools/list", "{}")])?
+        assert json_member(replies[0], "id").is_none()
+        assert dig(replies[1], "result.tools") == json_list([])
+    }
+}
+
+test "sdk_mcp_integration: test_control_request_for_notification_is_still_acknowledged" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Callbacks.Silent, KeptNotes, SessionStore.Memory, ScriptedCli([to_server("req-1", r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#, "greeter"), reply_to_request("req-1"), .Exit], answer_text("{}")) } {
+        with_client(Options { mcp_servers: greet_server() }) { mut client => { while client.receive()? is .Some(_) {} } }?
+        let frames = of_type(ScriptControl.sent(), "control_response")
+        assert frames.len() == 1
+        assert same_json(frames[0], r#"{"type":"control_response","response":{"subtype":"success","request_id":"req-1","response":{"mcp_response":{"jsonrpc":"2.0","result":{}}}}}"#)?
+    }
+}
+
+test "sdk_mcp_integration: test_unknown_server_is_a_jsonrpc_error" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let served = serve_script(tool_server([]), [to_server("lost", rpc_text("1", "tools/list", "{}"), "missing"), reply_to_request("lost")])?
+        assert dig(served.reply("lost"), "error.code") == value("-32601")?
+        assert text_at(dig(served.reply("lost"), "error"), "message").contains("missing")
+    }
+}
+
+test "sdk_mcp_integration: test_unimplemented_method_is_answered_by_the_server" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert dig(serve(tool_server([]), [rpc_text("1", "resources/list", "{}")])?[0], "error.code") == value("-32601")? }
+}
+
+test "sdk_mcp_integration: test_malformed_message_is_a_jsonrpc_error_and_the_session_survives" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let replies = serve(tool_server([]), [r#"{"jsonrpc":"2.0","id":5}"#, rpc_text("6", "tools/list", "{}")])?
+        assert dig(replies[0], "id") == value("5")?
+        assert dig(replies[0], "error.code") == value("-32603")?
+        assert dig(replies[1], "result.tools") == json_list([])
+    }
+}
+
+test "sdk_mcp_integration: test_message_mcp_reads_as_a_notification_gets_no_reply" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let replies = serve(tool_server([]), [r#"{"jsonrpc":"2.0","id":2.5,"method":"tools/list"}"#, rpc_text("6", "tools/list", "{}")])?
+        assert same_json(replies[0], r#"{"jsonrpc":"2.0","result":{}}"#)?
+        assert dig(replies[1], "result.tools") == json_list([])
+    }
+}
+
+test "sdk_mcp_integration: test_repeated_handshake_is_served_by_the_same_session" {
+    let steps: Vec<Step> = [
+        to_server("call", call_text("1", "slow")), .AwaitNote("slow {}"),
+        to_server("again", rpc_text("2", "initialize", HANDSHAKE)), reply_to_request("again"),
+        to_server("echo", call_text("3", "echo", r#"{"text":"hi"}"#)), reply_to_request("echo"),
+        .Note("release"), reply_to_request("call"),
+        to_server("list", rpc_text("4", "tools/list", "{}")), reply_to_request("list"),
+    ]
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let served = serve_script(tool_server([a_tool("slow"), a_tool("echo", [("text", .Text)])]), steps)?
+        assert dig(served.reply("again"), "result.serverInfo.name") == json_str("srv")
+        assert result_words(dig(served.reply("echo"), "result")) == ["hi"]
+        assert result_words(dig(served.reply("call"), "result")) == ["slow done"]
+        let tools: Vec<str> = [text_at(t, "name") for t in json_items(dig(served.reply("list"), "result.tools"))]
+        assert tools == ["slow", "echo"]
+    }
+}
+
+test "sdk_mcp_integration: test_message_before_any_initialize_starts_the_session" {
+    provide { std.Log.Null } {
+        let step = answer_rpc(SdkMcpServer { name: "srv" }, value(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#)?)
+        assert step is .Reply(_)
+        if step is .Reply(reply) { assert same_json(reply, r#"{"jsonrpc":"2.0","id":1,"result":{}}"#)? }
+    }
+}
+
+test "sdk_mcp_integration: test_close_tears_down_every_bridge_without_leaks" {
+    let servers: Map<str, McpServerConfig> = Map.new()
+    servers.insert("one", tool_server([a_tool("sleepy")]))
+    servers.insert("two", tool_server([a_tool("sleepy")]))
+    let steps: Vec<Step> = [to_server("a", call_text("1", "sleepy"), "one"), to_server("b", call_text("1", "sleepy", r#"{"n":2}"#), "two")]
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, KeptNotes } {
+        provide { TestTools, SessionStore.Memory, ScriptedCli(move steps, answer_text("{}")) } {
+            let started = std.sys.Clock.now()
+            with_client(Options { mcp_servers: .Named(servers) }) { mut client => {
+                while Notes.notes().len() < 2 { let _ = next_frame(mut client, .Some(std.sys.Clock.now() + 5_000_000))? }
+            } }?
+            assert std.sys.Clock.now() - started < 5_000_000_000
+            // Both callbacks have returned by the time the client is closed.
+            assert Notes.notes().slice(2, 4) == ["cancelled", "cancelled"]
+            assert of_type(ScriptControl.sent(), "control_response").is_empty()
+        }
+    }
+}
+
+test "sdk_mcp_integration: test_close_with_a_cancellable_tool_in_flight_is_prompt_and_quiet" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let started = std.sys.Clock.now()
+        let served = serve_script(tool_server([a_tool("sleepy")]), [to_server("call", call_text("1", "sleepy")), .AwaitNote("sleepy {}")])?
+        assert std.sys.Clock.now() - started < 5_000_000_000
+        assert served.notes == ["sleepy {}", "cancelled"]
+        assert served.warnings.is_empty()
+    }
+}
+
+test "sdk_mcp_integration: test_id_of_a_call_whose_waiter_gave_up_stays_reserved_until_the_server_answers" {
+    let steps: Vec<Step> = [
+        to_server("first", call_text("7", "slow")), .AwaitNote("slow {}"),
+        .Say(r#"{"type":"control_cancel_request","request_id":"first"}"#),
+        to_server("reused", call_text("7", "slow")), reply_to_request("reused"),
+        .Note("release"), .Pause(100),
+        to_server("again", call_text("7", "slow")), reply_to_request("again"),
+    ]
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let served = serve_script(tool_server([a_tool("slow")]), steps)?
+        assert dig(served.reply("reused"), "id") == value("7")?
+        assert text_at(dig(served.reply("reused"), "error"), "message").contains("already in flight")
+        assert result_words(dig(served.reply("again"), "result")) == ["slow done"]
+        assert !served.order.contains("first")
+        assert served.notes == ["slow {}", "release", "slow {}"]
+    }
+}
+
+test "sdk_mcp_integration: test_tools_list_wire_format" {
+    let read_data = SdkMcpTool { name: "read_data", description: "Read data from source", input_schema: input_schema([("source", .Text)]), annotations: .Some(ToolAnnotations { read_only_hint: .Some(true), open_world_hint: .Some(false) }) }
+    let delete_item = SdkMcpTool { name: "delete_item", description: "Delete an item", input_schema: input_schema([("id", .Text)]), annotations: .Some(ToolAnnotations { destructive_hint: .Some(true), idempotent_hint: .Some(true) }) }
+    let plain = SdkMcpTool { name: "plain", description: "Tool without annotations", input_schema: input_schema([("x", .Text), ("n", .Integer)]) }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tools = listed_tools(tool_server([read_data, delete_item, plain]))?
+        assert tools.len() == 3
+        assert same_json(tools[2], r#"{"name":"plain","description":"Tool without annotations","inputSchema":{"type":"object","properties":{"x":{"type":"string"},"n":{"type":"integer"}},"required":["x","n"]}}"#)?
+        assert text_at(tools[0], "name") == "read_data"
+        assert same_json(dig(tools[0], "annotations"), r#"{"readOnlyHint":true,"openWorldHint":false}"#)?
+        assert json_member(tools[0], "_meta").is_none()
+        assert text_at(tools[1], "name") == "delete_item"
+        assert same_json(dig(tools[1], "annotations"), r#"{"destructiveHint":true,"idempotentHint":true}"#)?
+    }
+}
+
+test "sdk_mcp_integration: test_max_result_size_chars_annotation_flows_to_cli" {
+    let large = a_tool("get_large_schema")
+    large.annotations = .Some(ToolAnnotations { read_only_hint: .Some(true), max_result_size_chars: .Some(500_000) })
+    let sized = a_tool("hand_built")
+    sized.annotations = .Some(ToolAnnotations { max_result_size_chars: .Some(333) })
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tools = listed_tools(tool_server([large, a_tool("small_tool"), sized]))?
+        assert same_json(dig(tools[0], "_meta"), r#"{"anthropic/maxResultSizeChars":500000}"#)?
+        assert dig(tools[0], "annotations.readOnlyHint") == json_bool(true)
+        assert json_member(tools[1], "_meta").is_none()
+        assert same_json(dig(tools[2], "_meta"), r#"{"anthropic/maxResultSizeChars":333}"#)?
+    }
+}
+
+test "sdk_mcp_integration: test_tool_call_text_results" {
+    let server = tool_server([a_tool("greet_user", [("name", .Text)]), a_tool("add_numbers", [("a", .Number), ("b", .Number)])])
+    let messages: Vec<str> = [rpc_text("1", "tools/list", "{}"), call_text("2", "greet_user", r#"{"name":"Alice"}"#), call_text("3", "add_numbers", r#"{"a":5,"b":3}"#)]
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let served = serve_script(server, one_by_one(messages))?
+        let names: Vec<str> = [text_at(t, "name") for t in json_items(dig(served.reply("m0"), "result.tools"))]
+        assert names == ["greet_user", "add_numbers"]
+        assert same_json(dig(served.reply("m1"), "result"), r#"{"content":[{"type":"text","text":"Hello, Alice!"}],"isError":false}"#)?
+        assert result_words(dig(served.reply("m2"), "result")) == ["The sum is 8"]
+        assert served.notes == [r#"greet_user {"name":"Alice"}"#, r#"add_numbers {"a":5,"b":3}"#]
+    }
+}
+
+test "sdk_mcp_integration: test_tool_call_image_content" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let result = call_result(a_tool("generate_chart", [("title", .Text)]), r#"{"title":"Sales"}"#)?
+        assert same_json(dig(result, "content"), "[{\"type\":\"text\",\"text\":\"Generated chart: Sales\"},{\"type\":\"image\",\"data\":\"$PNG_DATA\",\"mimeType\":\"image/png\"}]")?
+    }
+}
+
+test "sdk_mcp_integration: test_is_error_flag_propagated" {
+    let divide = a_tool("divide", [("a", .Number), ("b", .Number)])
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let failure = call_result(divide, r#"{"a":1,"b":0}"#)?
+        assert dig(failure, "isError") == json_bool(true)
+        assert json_member(failure, "is_error").is_none()
+        assert result_words(failure) == ["Division by zero"]
+        let success = call_result(divide, r#"{"a":6,"b":3}"#)?
+        assert dig(success, "isError") == json_bool(false)
+        assert result_words(success) == ["2"]
+    }
+}
+
+test "sdk_mcp_integration: test_unknown_tool_is_an_error_result" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let result = dig(serve(tool_server([a_tool("known")]), [call_text("1", "mystery")])?[0], "result")
+        assert dig(result, "isError") == json_bool(true)
+        assert result_words(result) == ["Tool 'mystery' not found"]
+    }
+}
+
+test "sdk_mcp_integration: test_handler_exception_is_an_error_result" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let result = call_result(a_tool("fail"))?
+        assert dig(result, "isError") == json_bool(true)
+        assert result_words(result) == ["Expected error"]
+    }
+}
+
+test "sdk_mcp_integration: test_invalid_arguments_are_rejected_before_the_handler_runs" {
+    let messages: Vec<str> = [call_text("1", "add_numbers", r#"{"a":1}"#), call_text("2", "add_numbers", r#"{"a":1,"b":"two"}"#), call_text("3", "add_numbers", r#"{"a":1,"b":2}"#)]
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let served = serve_script(tool_server([a_tool("add_numbers", [("a", .Number), ("b", .Number)])]), one_by_one(messages))?
+        let missing = dig(served.reply("m0"), "result")
+        assert dig(missing, "isError") == json_bool(true)
+        assert result_words(missing) == ["Input validation error: 'b' is a required property"]
+        let wrong_type = dig(served.reply("m1"), "result")
+        assert dig(wrong_type, "isError") == json_bool(true)
+        assert result_words(wrong_type)[0].starts_with("Input validation error: ")
+        assert result_words(wrong_type)[0].contains("'two'")
+        assert result_words(dig(served.reply("m2"), "result")) == ["The sum is 3"]
+        assert served.notes == [r#"add_numbers {"a":1,"b":2}"#]
+    }
+}
+
+test "sdk_mcp_integration: test_json_schema_constraints_are_enforced" {
+    let validate = SdkMcpTool { name: "validate", description: "Validate input", input_schema: value(r#"{"type":"object","properties":{"name":{"type":"string","minLength":2}},"required":["name"]}"#)? }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let too_short = call_result(validate, r#"{"name":"x"}"#)?
+        assert dig(too_short, "isError") == json_bool(true)
+        assert result_words(too_short)[0].starts_with("Input validation error: ")
+        assert result_words(call_result(validate, r#"{"name":"xy"}"#)?) == ["OK"]
+    }
+}
+
+test "sdk_mcp_integration: test_invalid_tool_schema_is_an_error_result" {
+    let broken = SdkMcpTool { name: "broken", description: "Has an invalid schema", input_schema: value(r#"{"type":"object","properties":{"x":{"type":"bogus"}}}"#)? }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let result = call_result(broken, r#"{"x":1}"#)?
+        assert dig(result, "isError") == json_bool(true)
+        assert result_words(result)[0].contains("bogus")
+    }
+}
+
+priv fn cancel_call_text(id: str) -> str { "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":$id,\"reason\":\"user interrupted\"}}" }
+
+test "sdk_mcp_integration: test_cancelled_tool_call_is_ended" {
+    let steps: Vec<Step> = [
+        to_server("call", call_text("77", "sleepy")), .AwaitNote("sleepy {}"),
+        to_server("cancel", cancel_call_text("77")), reply_to_request("call"), .AwaitNote("cancelled"),
+        to_server("list", rpc_text("78", "tools/list", "{}")), reply_to_request("list"),
+    ]
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let served = serve_script(tool_server([a_tool("sleepy")]), steps)?
+        assert served.notes == ["sleepy {}", "cancelled"]
+        assert dig(served.reply("call"), "id") == value("77")?
+        assert text_at(dig(served.reply("call"), "error"), "message") == "Request cancelled"
+        assert dig(served.reply("list"), "result.tools.0.name") == json_str("sleepy")
+    }
+}
+
+test "sdk_mcp_integration: test_reusing_an_in_flight_request_id_is_refused_without_reaching_the_server" {
+    let steps: Vec<Step> = [
+        to_server("first", call_text("7", "slow")), .AwaitNote("slow {}"),
+        to_server("second", call_text("7", "slow")), reply_to_request("second"),
+        .Note("release"), reply_to_request("first"),
+    ]
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let served = serve_script(tool_server([a_tool("slow")]), steps)?
+        assert dig(served.reply("second"), "id") == value("7")?
+        assert text_at(dig(served.reply("second"), "error"), "message").contains("already in flight")
+        assert result_words(dig(served.reply("first"), "result")) == ["slow done"]
+        assert served.notes == ["slow {}", "release"]
+    }
+}
+
+test "sdk_mcp_integration: test_concurrent_tool_calls_on_one_server_both_resolve" {
+    // The answers come in either order, so the CLI waits for the callbacks and not for one reply.
+    let steps: Vec<Step> = [to_server("a", call_text("1", "rendezvous", r#"{"tag":"a"}"#)), to_server("b", call_text("2", "rendezvous", r#"{"tag":"b"}"#)), .AwaitNote(r#"rendezvous {"tag":"a"}"#), .AwaitNote(r#"rendezvous {"tag":"b"}"#), .Pause(200)]
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let served = serve_script(tool_server([a_tool("rendezvous", [("tag", .Text)])]), steps)?
+        assert result_words(dig(served.reply("a"), "result")) == ["a"]
+        assert result_words(dig(served.reply("b"), "result")) == ["b"]
+    }
+}
+
+test "sdk_mcp_integration: test_resource_link_content_converted_to_text" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let result = call_result(a_tool("get_resource", [("url", .Text)]), r#"{"url":"https://example.com/doc.pdf"}"#)?
+        assert same_json(dig(result, "content"), r#"[{"type":"text","text":"My Document\nhttps://example.com/doc.pdf\nA test document"}]"#)?
+    }
+}
+
+test "sdk_mcp_integration: test_embedded_resource_text_content_converted" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert same_json(dig(call_result(a_tool("get_embedded"))?, "content"), r#"[{"type":"text","text":"File contents here"}]"#)?
+    }
+}
+
+test "sdk_mcp_integration: test_binary_embedded_resource_skipped_with_warning" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let served = serve_script(tool_server([a_tool("get_binary")]), one_by_one([call_text("1", "get_binary")]))?
+        assert dig(served.reply("m0"), "result.content") == json_list([])
+        assert served.warnings.len() == 1
+        assert served.warnings[0].contains("Binary embedded resource")
+    }
+}
+
+test "sdk_mcp_integration: test_mixed_content_types_with_resource_link" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let content = dig(call_result(a_tool("get_mixed"))?, "content")
+        assert same_json(content, "[{\"type\":\"text\",\"text\":\"Here is the document:\"},{\"type\":\"image\",\"data\":\"$PNG_DATA\",\"mimeType\":\"image/png\"},{\"type\":\"text\",\"text\":\"Report\\nhttps://example.com/report\"}]")?
+    }
+}
+
+/// An MCP server the caller runs itself. `blocking` doesn't notice that it is cancelled.
+priv layer HandBuiltServer: Callbacks needs { Notes, std.sys.Clock } {
+    fn mcp_message(_server: str, message: std.json.Value) -> Option<std.json.Value> fails { CallbackError } {
+        let id = json_field(message, "id") ?? { return .None }
+        let method = text_at(message, "method")
+        if method == "broken/method" { fail CallbackError { message: "cannot serve today" } }
+        let result = match method {
+            "initialize" => r#"{"protocolVersion":"2025-06-18","capabilities":{"tools":{},"resources":{}},"serverInfo":{"name":"hand-built","version":"0.1.0"}}"#,
+            "tools/list" => r#"{"tools":[{"name":"raw","description":"Returns content the SDK factory never produces","inputSchema":{"type":"object","properties":{"n":{"type":"integer"}}}}]}"#,
+            "resources/list" => r#"{"resources":[{"uri":"memo://readme","name":"readme"}]}"#,
+            _ => {
+                let tool = text_at(dig(message, "params"), "name")
+                Notes.note("$tool started")
+                if tool == "blocking" {
+                    wait_for_note("release")
+                    Notes.note("blocking finished")
+                }
+                r#"{"content":[{"type":"text","text":"verbatim"},{"type":"audio","data":"UklGRg==","mimeType":"audio/wav"}],"structuredContent":{"tool":"TOOL","arguments":ARGUMENTS},"isError":false}"#
+                    .replace("TOOL", tool)
+                    .replace("ARGUMENTS", dig(message, "params.arguments").encode())
+            },
+        }
+        .Some(rpc_result(id, std.json.Value.parse(result) ?? .Null))
+    }
+}
+
+priv fn serve_hand_built(steps: Vec<Step>) -> Served needs { std.sys.Host, std.tasks.Tasks } fails { Error } {
+    provide { KeptNotes } {
+        provide { TestLog, HandBuiltServer } { run_script(.Custom { name: "hand-built" }, steps)? }
+    }
+}
+
+test "sdk_mcp_integration: test_hand_built_server_is_served_verbatim" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let served = serve_hand_built(one_by_one([rpc_text("1", "initialize", HANDSHAKE), rpc_text("2", "tools/list", "{}"), call_text("3", "raw", r#"{"n":7}"#), rpc_text("4", "resources/list", "{}")]))?
+        assert same_json(dig(served.reply("m0"), "result.serverInfo"), r#"{"name":"hand-built","version":"0.1.0"}"#)?
+        assert json_keys(dig(served.reply("m0"), "result.capabilities")) == ["tools", "resources"]
+        assert dig(served.reply("m1"), "result.tools.0.name") == json_str("raw")
+        assert same_json(dig(served.reply("m2"), "result"), r#"{"content":[{"type":"text","text":"verbatim"},{"type":"audio","data":"UklGRg==","mimeType":"audio/wav"}],"structuredContent":{"tool":"raw","arguments":{"n":7}},"isError":false}"#)?
+        assert dig(served.reply("m3"), "result.resources.0.uri") == json_str("memo://readme")
+    }
+}
+
+test "a server of the caller's own that fails answers with a JSON-RPC error" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let served = serve_hand_built(one_by_one([rpc_text("1", "broken/method", "{}"), rpc_text("2", "tools/list", "{}")]))?
+        assert same_json(served.reply("m0"), r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"cannot serve today"}}"#)?
+        assert dig(served.reply("m1"), "result.tools.0.name") == json_str("raw")
+    }
+}
+
+test "sdk_mcp_integration: test_late_response_for_a_caller_that_gave_up_is_dropped" {
+    let steps: Vec<Step> = [
+        to_server("slow", call_text("1", "slow")), .AwaitNote("slow {}"),
+        .Say(r#"{"type":"control_cancel_request","request_id":"slow"}"#), .Pause(20), .Note("release"), .Pause(100),
+        to_server("fast", call_text("2", "fast")), reply_to_request("fast"),
+    ]
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let served = serve_script(tool_server([a_tool("slow"), a_tool("fast")]), steps)?
+        assert result_words(dig(served.reply("fast"), "result")) == ["OK"]
+        assert !served.order.contains("slow")
+    }
+}
+
+test "sdk_mcp_integration: test_tool_that_outlives_its_cancellation_does_not_break_the_server" {
+    let steps: Vec<Step> = [
+        to_server("stubborn", call_text("41", "slow")), .AwaitNote("slow {}"),
+        to_server("cancel", cancel_call_text("41")), reply_to_request("stubborn"),
+        to_server("echo", call_text("42", "echo", r#"{"text":"still here"}"#)), reply_to_request("echo"),
+        .Note("release"),
+    ]
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let served = serve_script(tool_server([a_tool("slow"), a_tool("echo", [("text", .Text)])]), steps)?
+        assert dig(served.reply("stubborn"), "error").is_object()
+        assert result_words(dig(served.reply("echo"), "result")) == ["still here"]
+        assert served.warnings.is_empty()
+    }
+}
+
+test "sdk_mcp_integration: test_cancelling_a_hand_built_servers_call_never_stops_the_server" {
+    let steps: Vec<Step> = [
+        to_server("call", call_text("21", "blocking")), .AwaitNote("blocking started"),
+        to_server("cancel", cancel_call_text("21")), reply_to_request("call"),
+        .Note("release"), .AwaitNote("blocking finished"), .Pause(50),
+        to_server("echo", call_text("22", "echo")), reply_to_request("echo"),
+    ]
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let served = serve_hand_built(steps)?
+        assert text_at(dig(served.reply("call"), "error"), "message") == "Request cancelled"
+        assert dig(served.reply("echo"), "result.structuredContent.tool") == json_str("echo")
+        assert served.warnings.is_empty()
+        assert served.order == ["open", "ready", "call", "cancel", "echo"]
+    }
+}
+
+priv fn schema_is(kind: InputType, expected: str) -> bool fails { std.json.Bad } { same_json(kind.to_schema(), expected)? }
+
+priv fn required_field(name: str, kind: InputType) -> InputField { InputField { name: name.clone(), kind: kind.clone() } }
+
+priv fn described(kind: InputType, description: str) -> InputType { .Described { kind: kind.clone(), description: description.clone() } }
+
+priv fn address() -> InputType { .Object([required_field("street", .Text), required_field("city", .Text)]) }
+
+test "sdk_mcp_integration: test_basic_str" { assert schema_is(.Text, r#"{"type":"string"}"#)? }
+test "sdk_mcp_integration: test_basic_int" { assert schema_is(.Integer, r#"{"type":"integer"}"#)? }
+test "sdk_mcp_integration: test_basic_float" { assert schema_is(.Number, r#"{"type":"number"}"#)? }
+test "sdk_mcp_integration: test_basic_bool" { assert schema_is(.Boolean, r#"{"type":"boolean"}"#)? }
+test "sdk_mcp_integration: test_bare_list" { assert schema_is(.AnyList, r#"{"type":"array"}"#)? }
+test "sdk_mcp_integration: test_bare_dict" { assert schema_is(.AnyObject, r#"{"type":"object"}"#)? }
+test "sdk_mcp_integration: test_parameterized_list" { assert schema_is(.List(.Text), r#"{"type":"array","items":{"type":"string"}}"#)? }
+test "sdk_mcp_integration: test_parameterized_list_int" { assert schema_is(.List(.Integer), r#"{"type":"array","items":{"type":"integer"}}"#)? }
+test "sdk_mcp_integration: test_multi_type_union" { assert schema_is(.AnyOf([.Text, .Integer]), r#"{"anyOf":[{"type":"string"},{"type":"integer"}]}"#)? }
+
+test "sdk_mcp_integration: TestPythonTypeToJsonSchema.test_nested_typeddict" {
+    assert schema_is(address(), r#"{"type":"object","properties":{"street":{"type":"string"},"city":{"type":"string"}},"required":["city","street"]}"#)?
+}
+
+test "sdk_mcp_integration: test_annotated_with_description" { assert schema_is(described(.Text, "The search query"), r#"{"type":"string","description":"The search query"}"#)? }
+
+test "sdk_mcp_integration: test_annotated_list_with_description" {
+    assert schema_is(described(.List(.Integer), "List of IDs"), r#"{"type":"array","items":{"type":"integer"},"description":"List of IDs"}"#)?
+}
+
+test "sdk_mcp_integration: test_annotated_in_dict_style_schema" {
+    let search = a_tool("search", [("query", described(.Text, "The search query")), ("limit", described(.Integer, "Max results to return"))])
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert same_json(dig(listed_tools(tool_server([search]))?[0], "inputSchema.properties"), r#"{"query":{"type":"string","description":"The search query"},"limit":{"type":"integer","description":"Max results to return"}}"#)?
+    }
+}
+
+priv fn search_params() -> InputType { .Object([required_field("query", .Text), required_field("max_results", .Integer)]) }
+
+priv const SEARCH_SCHEMA: str = r#"{"type":"object","properties":{"query":{"type":"string"},"max_results":{"type":"integer"}},"required":["max_results","query"]}"#
+
+test "sdk_mcp_integration: test_simple_typeddict" { assert schema_is(search_params(), SEARCH_SCHEMA)? }
+
+test "sdk_mcp_integration: test_typeddict_with_all_basic_types" {
+    let all = InputType.Object([required_field("name", .Text), required_field("count", .Integer), required_field("score", .Number), required_field("active", .Boolean)])
+    assert schema_is(all, r#"{"type":"object","properties":{"name":{"type":"string"},"count":{"type":"integer"},"score":{"type":"number"},"active":{"type":"boolean"}},"required":["active","count","name","score"]}"#)?
+}
+
+test "sdk_mcp_integration: test_typeddict_with_optional_fields" {
+    let config = InputType.Object([required_field("name", .Text), InputField { name: "timeout", kind: .Integer, required: false }])
+    assert schema_is(config, r#"{"type":"object","properties":{"name":{"type":"string"},"timeout":{"type":"integer"}},"required":["name"]}"#)?
+}
+
+test "sdk_mcp_integration: test_typeddict_with_list_field" {
+    let tagged = InputType.Object([required_field("name", .Text), required_field("tags", .List(.Text))])
+    assert same_json(dig(tagged.to_schema(), "properties.tags"), r#"{"type":"array","items":{"type":"string"}}"#)?
+}
+
+test "sdk_mcp_integration: test_typeddict_with_annotated_descriptions" {
+    let params = InputType.Object([required_field("query", described(.Text, "The search query")), required_field("limit", described(.Integer, "Max results to return")), required_field("verbose", .Boolean)])
+    assert schema_is(params, r#"{"type":"object","properties":{"query":{"type":"string","description":"The search query"},"limit":{"type":"integer","description":"Max results to return"},"verbose":{"type":"boolean"}},"required":["limit","query","verbose"]}"#)?
+}
+
+test "sdk_mcp_integration: test_typeddict_annotated_with_notrequired" {
+    let config = InputType.Object([required_field("name", described(.Text, "Config name")), InputField { name: "timeout", kind: described(.Integer, "Timeout in seconds"), required: false }])
+    assert schema_is(config, r#"{"type":"object","properties":{"name":{"type":"string","description":"Config name"},"timeout":{"type":"integer","description":"Timeout in seconds"}},"required":["name"]}"#)?
+}
+
+test "sdk_mcp_integration: TestTypedDictToJsonSchema.test_nested_typeddict" {
+    let person = InputType.Object([required_field("name", .Text), required_field("address", address())]).to_schema()
+    assert dig(person, "type") == json_str("object")
+    assert dig(person, "properties.name.type") == json_str("string")
+    assert dig(person, "properties.address.type") == json_str("object")
+    assert same_json(dig(person, "properties.address.properties"), r#"{"street":{"type":"string"},"city":{"type":"string"}}"#)?
+}
+
+test "sdk_mcp_integration: test_typeddict_empty" { assert schema_is(.Object([]), r#"{"type":"object","properties":{}}"#)? }
+
+test "sdk_mcp_integration: test_typeddict_tool_schema_in_list_tools" {
+    let search = SdkMcpTool { name: "search", description: "Search for items", input_schema: search_params().to_schema() }
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert same_json(dig(listed_tools(tool_server([search]))?[0], "inputSchema"), SEARCH_SCHEMA)? }
+}
+
+test "sdk_mcp_integration: test_typeddict_tool_call_works" {
+    let multiply = SdkMcpTool { name: "multiply", description: "Multiply two numbers", input_schema: InputType.Object([required_field("a", .Number), required_field("b", .Number)]).to_schema() }
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert result_words(call_result(multiply, r#"{"a":6,"b":7}"#)?) == ["Product: 42"] }
+}
+
+test "sdk_mcp_integration: test_dict_schema_still_works" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert same_json(dig(listed_tools(tool_server([a_tool("echo", [("message", .Text)])]))?[0], "inputSchema"), r#"{"type":"object","properties":{"message":{"type":"string"}},"required":["message"]}"#)?
+    }
+}
+
+test "sdk_mcp_integration: test_json_schema_dict_passthrough" {
+    let schema = r#"{"type":"object","properties":{"name":{"type":"string","minLength":1},"age":{"type":"integer","minimum":0}},"required":["name"]}"#
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert same_json(dig(listed_tools(tool_server([SdkMcpTool { name: "validate", description: "Validate input", input_schema: value(schema)? }]))?[0], "inputSchema"), schema)?
+    }
+}
+
+test "sdk_mcp_integration: test_tool_list_is_stable" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let replies = serve(tool_server([a_tool("cached", [("x", .Text)])]), [rpc_text("1", "tools/list", "{}"), rpc_text("2", "tools/list", "{}")])?
+        assert dig(replies[0], "result.tools") == dig(replies[1], "result.tools")
+        assert dig(replies[0], "result.tools.0.name") == json_str("cached")
+    }
+}

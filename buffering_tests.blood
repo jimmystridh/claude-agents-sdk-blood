@@ -1,0 +1,186 @@
+namespace claude_agents
+
+/// What a CLI that writes these pieces, with a pause after each, sends.
+priv fn collect(pieces: Vec<str>, max_buffer_size: Option<u64> = .None) -> Vec<std.json.Value> needs { std.sys.Host, std.tasks.Tasks } fails { Error, std.sys.IoError } {
+    let out: Vec<std.json.Value> = []
+    provide { std.Log.Null, Callbacks.Silent } {
+        provide { NoStore, Transport.Subprocess } {
+            with_folder { folder => {
+                let script = ""
+                for i in 0..pieces.len() {
+                    std.sys.write_text("$folder/$i", pieces[i])?
+                    script.push("cat \"$$D/$i\"; sleep 0.02\n")
+                }
+                let found = frames_of(Options { cli_path: .Some(fake_cli(folder, script)?), max_buffer_size })?
+                out = move found
+            } }?
+        }
+    }
+    out
+}
+
+priv fn cut(text: str, places: Vec<u64>) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for place in places {
+        out.push(text[start..place].clone())
+        start = place
+    }
+    out.push(text[start..text.len()].clone())
+    out
+}
+
+priv fn cut_every(text: str, size: u64) -> Vec<str> {
+    let places: Vec<u64> = []
+    let at = size
+    while at < text.len() {
+        places.push(at)
+        at += size
+    }
+    cut(text, places)
+}
+
+test "subprocess_buffering: test_multiple_json_objects_on_single_line" {
+    let first = r#"{"type":"message","id":"msg1","content":"First message"}"#
+    let second = r#"{"type":"result","id":"res1","status":"completed"}"#
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert collect(["$first\n$second"])? == [value(first)?, value(second)?] }
+}
+
+test "subprocess_buffering: test_json_with_embedded_newlines" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let messages = collect(["${r#"{"type":"message","content":"Line 1\nLine 2\nLine 3"}"#}\n${r#"{"type":"result","data":"Some\nMultiline\nContent"}"#}"])?
+        assert messages.len() == 2
+        assert dig(messages[0], "content") == json_str("Line 1\nLine 2\nLine 3")
+        assert dig(messages[1], "data") == json_str("Some\nMultiline\nContent")
+    }
+}
+
+test "subprocess_buffering: test_multiple_newlines_between_objects" {
+    let first = r#"{"type":"message","id":"msg1"}"#
+    let second = r#"{"type":"result","id":"res1"}"#
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert collect(["$first\n\n\n$second"])? == [value(first)?, value(second)?] }
+}
+
+test "subprocess_buffering: test_split_json_across_multiple_reads" {
+    let line = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"TEXT"},{"type":"tool_use","id":"tool_123","name":"Read","input":{"file_path":"/test.txt"}}]}}"#.replace("TEXT", "x".repeat(1_000))
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert collect(cut(line, [100, 250]))? == [value(line)?] }
+}
+
+test "subprocess_buffering: test_large_minified_json" {
+    let rows: Vec<str> = [r#"{"id":ID,"value":"TEXT"}"#.replace("ID", std.text.show(i)).replace("TEXT", "x".repeat(100)) for i in 0..1_000]
+    let content = json_str("{\"data\":[${std.text.join(rows, ",")}]}").encode()
+    let line = r#"{"type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_016fed1NhiaMLqnEvrj5NUaj","type":"tool_result","content":CONTENT}]}}"#.replace("CONTENT", content)
+    assert line.len() > 65_536
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert collect(cut_every(line, 65_536))? == [value(line)?] }
+}
+
+test "subprocess_buffering: test_buffer_size_exceeded" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert decode_failure(["{\"data\": \"${"x".repeat(DEFAULT_MAX_BUFFER + 1_000)}"])?.contains("exceeded maximum buffer size")
+    }
+}
+
+/// Why what this CLI writes can't be decoded, or "" when it can.
+priv fn decode_failure(pieces: Vec<str>, max_buffer_size: Option<u64> = .None) -> str needs { std.sys.Host, std.tasks.Tasks } fails { Error, std.sys.IoError } {
+    let _ = collect(pieces, max_buffer_size) catch { Error.JsonDecode { line, reason } => return "$line: $reason", _ => ? }
+    ""
+}
+
+test "subprocess_buffering: test_buffer_size_option" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert decode_failure(["{\"data\": \"${"x".repeat(522)}"], .Some(512))?.contains("maximum buffer size of 512 bytes")
+    }
+}
+
+test "subprocess_buffering: test_mixed_complete_and_split_json" {
+    let start = r#"{"type":"system","subtype":"start"}"#
+    let large = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"TEXT"}]}}"#.replace("TEXT", "y".repeat(5_000))
+    let end = r#"{"type":"system","subtype":"end"}"#
+    let whole = "$start\n$large\n$end"
+    let at = start.len() + 1
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert collect(cut(whole, [at, at + 1_000, at + 3_000]))? == [value(start)?, value(large)?, value(end)?] }
+}
+
+test "subprocess_buffering: test_non_json_debug_lines_skipped" {
+    let debug = "[SandboxDebug] Seccomp filtering not available"
+    let init = r#"{"type":"system","subtype":"init"}"#
+    let done = r#"{"type":"result","subtype":"success"}"#
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert collect(["$debug\n$init\n$debug\n$done\n"])? == [value(init)?, value(done)?] }
+}
+
+test "subprocess_buffering: test_interleaved_non_json_lines_skipped" {
+    let init = r#"{"type":"system","subtype":"init"}"#
+    let done = r#"{"type":"result","subtype":"success"}"#
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert collect(["[SandboxDebug] line 1\n", "[SandboxDebug] line 2\n", "$init\n", "WARNING: something\n", "$done\n"])? == [value(init)?, value(done)?]
+    }
+}
+
+test "subprocess_buffering: test_whitespace_at_chunk_boundary_preserved" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for space in [" ", "  ", "\u{a0}", "\u{2009}", "\u{3000}"] {
+            let content = "${"A".repeat(1_000)}$space${"B".repeat(1_000)}"
+            let line = "{\"type\":\"assistant\",\"data\":\"$content\"}"
+            let messages = collect(cut("$line\n", [line.find(space)? + space.len()]))?
+            assert messages.len() == 1
+            assert dig(messages[0], "data") == json_str(content)
+        }
+    }
+}
+
+test "subprocess_buffering: test_whitespace_preserved_across_realistic_64kib_chunking" {
+    let content = "S${" ".repeat(400_000)}E"
+    let pieces = cut_every("{\"type\":\"assistant\",\"data\":\"$content\"}\n", 65_536)
+    assert pieces.len() > 6
+    for i in 1..pieces.len() { assert pieces[i].starts_with(" ") && pieces[i - 1].ends_with(" ") }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let messages = collect(pieces)?
+        assert messages.len() == 1
+        assert dig(messages[0], "data") == json_str(content)
+    }
+}
+
+test "subprocess_buffering: test_complete_oversized_line_still_raises" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert decode_failure(["{\"type\":\"x\",\"data\":\"${"y".repeat(612)}\"}\n"], .Some(512))?.contains("maximum buffer size of 512 bytes")
+    }
+}
+
+test "subprocess_buffering: test_malformed_complete_line_raises" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert decode_failure(["{\"type\":\"assistant\",\"broken\n{\"type\":\"result\"}\n"])? != "" }
+}
+
+test "subprocess_buffering: test_non_json_line_still_skipped" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert collect(["[SandboxDebug] starting up\n{\"type\":\"result\"}\nplain text trailer\n"])? == [value(r#"{"type":"result"}"#)?]
+    }
+}
+
+test "subprocess_buffering: test_final_message_without_trailing_newline_is_yielded" {
+    let done = r#"{"type":"result","subtype":"success"}"#
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert collect([done.clone()])? == [value(done)?] }
+}
+
+test "subprocess_buffering: test_truncated_final_line_is_dropped_not_raised" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert collect(["{\"type\":\"result\"}\n{\"type\":\"assist"])? == [value(r#"{"type":"result"}"#)?] }
+}
+
+/// The lines a framer finds when the bytes come in pieces of this size.
+priv fn framed(bytes: Vec<u8>, size: u64) -> Vec<str> fails { std.Malformed } {
+    let framer = LineFramer.new()
+    let lines: Vec<str> = []
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = std.num.min(at + size, bytes.len())
+        framer.pending.push_bytes(bytes.view_of()[at..end])
+        while LineFramer.next_line(mut framer) is .Some(line) { lines.push(line.to_str()?) }
+        at = end
+    }
+    lines.push(LineFramer.take_rest(mut framer).to_str()?)
+    lines
+}
+
+test "lines come whole wherever a piece ends, even inside a character" {
+    let text = "first å\n\nthird \u{1f600} line\nrest\u{3000}"
+    for size in 1..text.len() + 1 { assert framed(std.bytes.of_str(text), size)? == ["first å", "", "third \u{1f600} line", "rest\u{3000}"] }
+}

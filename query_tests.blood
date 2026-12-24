@@ -1,0 +1,764 @@
+namespace claude_agents
+
+/// The `initialize` request these options lead to, when the CLI answers it with `info`.
+priv fn initialized(options: Options, info: str = "{}") -> std.json.Value needs { std.sys.Host, std.tasks.Tasks } fails { Error } {
+    provide { Callbacks.Silent, KeptNotes } {
+        let played = play([.Say(RESULT.clone())], options, "Hello", info)
+        if played.failure is .Some(why) { fail why.clone() }
+        dig(played.sent[0], "request")
+    }
+}
+
+priv fn hooked(matcher: HookMatcher) -> Options {
+    let hooks: Map<str, Vec<HookMatcher>> = Map.new()
+    hooks.insert("PreToolUse", [matcher.clone()])
+    Options { hooks }
+}
+
+priv fn with_hook() -> Options { hooked(HookMatcher { hooks: ["check"] }) }
+
+test "query: test_initialize_sends_exclude_dynamic_sections" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let sent = initialized(Options { system_prompt: .Some(.ClaudeCode { exclude_dynamic_sections: .Some(true) }) })?
+        assert dig(sent, "subtype") == json_str("initialize")
+        assert dig(sent, "excludeDynamicSections") == json_bool(true)
+    }
+}
+
+test "query: test_initialize_omits_exclude_dynamic_sections_when_unset" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let sent = initialized(Options {})?
+        assert dig(sent, "subtype") == json_str("initialize")
+        assert json_member(sent, "excludeDynamicSections").is_none()
+    }
+}
+
+test "query: test_initialize_sends_system_prompt_snapshot" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let sent = initialized(Options { system_prompt: .Some(.ClaudeCode { snapshot: .Some(false) }) })?
+        assert dig(sent, "subtype") == json_str("initialize")
+        assert dig(sent, "systemPromptSnapshot") == json_bool(false)
+    }
+}
+
+test "query: test_initialize_omits_system_prompt_snapshot_when_unset" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert json_member(initialized(Options {})?, "systemPromptSnapshot").is_none() }
+}
+
+test "query: test_initialize_sends_skills_list" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert dig(initialized(Options { skills: .Some(.Only(["pdf", "docx"])) })?, "skills") == json_strs(["pdf", "docx"])
+        assert json_member(initialized(Options { skills: .Some(.Only([])) })?, "skills") == .Some(json_strs([]))
+    }
+}
+
+test "query: test_initialize_omits_skills_for_none_and_all" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert json_member(initialized(Options {})?, "skills").is_none()
+        assert json_member(initialized(Options { skills: .Some(.All) })?, "skills").is_none()
+    }
+}
+
+test "query: test_initialize_sends_hook_on_failure" {
+    let supported = r#"{"hook_on_failure_supported":true}"#
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let block = initialized(hooked(HookMatcher { hooks: ["check"], on_failure: .Some(.Block) }), supported)?
+        assert dig(block, "hooks.PreToolUse.0.onFailure") == json_str("block")
+        let proceed = initialized(hooked(HookMatcher { hooks: ["check"], on_failure: .Some(.Continue) }), supported)?
+        assert dig(proceed, "hooks.PreToolUse.0.onFailure") == json_str("continue")
+    }
+}
+
+test "query: test_initialize_refuses_block_when_cli_lacks_on_failure" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let sent = try initialized(hooked(HookMatcher { hooks: ["check"], on_failure: .Some(.Block) }))
+        assert sent is .Err(.Connection { .. })
+        assert text_of_failure(sent).contains("on_failure")
+    }
+}
+
+test "query: test_initialize_refuses_block_when_hooks_were_not_applied" {
+    let info = r#"{"hook_on_failure_supported":true,"hooks_applied":false}"#
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let sent = try initialized(hooked(HookMatcher { hooks: ["check"], on_failure: .Some(.Block) }), info)
+        assert sent is .Err(.Connection { .. })
+        assert text_of_failure(sent).contains("did not register")
+    }
+}
+
+test "query: test_initialize_allows_continue_when_cli_lacks_on_failure" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let sent = initialized(hooked(HookMatcher { hooks: ["check"], on_failure: .Some(.Continue) }))?
+        assert dig(sent, "hooks.PreToolUse.0.onFailure") == json_str("continue")
+    }
+}
+
+test "query: test_initialize_omits_hook_on_failure_when_unset" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let matcher = dig(initialized(with_hook())?, "hooks.PreToolUse.0")
+        assert dig(matcher, "hookCallbackIds") == json_strs(["hook_0"])
+        assert json_member(matcher, "onFailure").is_none()
+    }
+}
+
+test "query: test_initialize_sends_forward_subagent_text_when_enabled" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert dig(initialized(Options { forward_subagent_text: true })?, "forwardSubagentText") == json_bool(true) }
+}
+
+test "query: test_initialize_omits_forward_subagent_text_by_default" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert json_member(initialized(Options {})?, "forwardSubagentText").is_none()
+        assert json_member(initialized(Options { forward_subagent_text: false })?, "forwardSubagentText").is_none()
+    }
+}
+
+test "query: test_boolean_option_reaches_initialize" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for enabled in [true, false] {
+            let expected: Option<std.json.Value> = if enabled { .Some(json_bool(true)) } else { .None }
+            let forward = initialized(Options { forward_subagent_text: enabled })?
+            assert json_member(forward, "forwardSubagentText") == expected
+            assert json_member(forward, "askWhenAutoModeCannotCheck").is_none()
+            let ask = initialized(Options { ask_when_auto_mode_cannot_check: enabled })?
+            assert json_member(ask, "askWhenAutoModeCannotCheck") == expected
+            assert json_member(ask, "forwardSubagentText").is_none()
+        }
+    }
+}
+
+priv fn greet_server() -> McpServers {
+    let servers: Map<str, McpServerConfig> = Map.new()
+    servers.insert("greeter", .Sdk(SdkMcpServer {
+        name: "greeter",
+        tools: [SdkMcpTool { name: "greet", description: "Greet a user", input_schema: input_schema([("name", .Text)]) }],
+    }))
+    .Named(servers)
+}
+
+priv const GREETER_INITIALIZE: str = r#"{"type":"control_request","request_id":"mcp_init_1","request":{"subtype":"mcp_message","server_name":"greeter","message":{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test-cli","version":"0"}}}}}"#
+priv const GREETER_LIST: str = r#"{"type":"control_request","request_id":"mcp_init_2","request":{"subtype":"mcp_message","server_name":"greeter","message":{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}}}"#
+
+/// A CLI that asks for a tool server's tools before it answers the prompt.
+priv fn mcp_handshake() -> Vec<Step> {
+    [.Say(GREETER_INITIALIZE.clone()), .Await("mcp_init_1"), .Say(GREETER_LIST.clone()), .Await("mcp_init_2"), .Say(ASSISTANT.clone()), .Say(RESULT.clone())]
+}
+
+priv fn handshake_succeeded(sent: Vec<std.json.Value>) -> bool {
+    let replies = of_type(sent, "control_response")
+    let names: Vec<std.json.Value> = [dig(t, "name") for t in json_items(dig(replies[1], "response.response.mcp_response.result.tools"))]
+    replies.len() == 2
+        && dig(replies[0], "response.subtype") == json_str("success")
+        && dig(replies[0], "response.response.mcp_response.result.serverInfo.name") == json_str("greeter")
+        && dig(replies[1], "response.subtype") == json_str("success")
+        && names == [json_str("greet")]
+}
+
+test "query: test_string_prompt_waits_for_result_with_sdk_mcp_servers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Callbacks.Silent, KeptNotes } {
+        let played = play([.Say(ASSISTANT.clone()), .Say(RESULT.clone())], Options { mcp_servers: greet_server() })
+        assert kinds(played.messages) == ["assistant", "result"]
+        assert played.closed_after == .Some(2)
+        assert dig(played.sent[1], "type") == json_str("user")
+        assert dig(played.sent[1], "message.content") == json_str("Hello")
+    }
+}
+
+test "query: test_string_prompt_without_mcp_servers_closes_immediately" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Callbacks.Silent, KeptNotes } {
+        let played = play([.Say(ASSISTANT.clone()), .Say(RESULT.clone())], Options {})
+        assert kinds(played.messages) == ["assistant", "result"]
+        assert played.closed_after == .Some(0)
+    }
+}
+
+test "query: test_string_prompt_mcp_server_control_requests_succeed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Callbacks.Silent, KeptNotes } {
+        let played = play(mcp_handshake(), Options { mcp_servers: greet_server() }, "Greet Alice")
+        assert kinds(played.messages) == ["assistant", "result"]
+        assert handshake_succeeded(played.sent)
+    }
+}
+
+test "query: test_string_prompt_with_hooks_waits_for_result" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Callbacks.Silent, KeptNotes } {
+        let played = play([.Say(ASSISTANT.clone()), .Say(RESULT.clone())], with_hook(), "Do something")
+        assert kinds(played.messages) == ["assistant", "result"]
+        assert played.closed_after == .Some(2)
+    }
+}
+
+priv const TASK_STARTED: str = r#"{"type":"system","subtype":"task_started","task_id":"task-1","task_type":"local_agent","description":"background subagent","uuid":"uuid-ts1","session_id":"test"}"#
+priv const SHELL_TASK_STARTED: str = r#"{"type":"system","subtype":"task_started","task_id":"shell-1","task_type":"local_bash","description":"npm run dev","uuid":"uuid-ts2","session_id":"test"}"#
+priv const TASK_NOTIFICATION: str = r#"{"type":"system","subtype":"task_notification","task_id":"task-1","status":"completed","output_file":"/tmp/task-1.output","summary":"done","uuid":"uuid-tn1","session_id":"test"}"#
+priv const TASK_COMPLETED: str = r#"{"type":"system","subtype":"task_updated","task_id":"task-1","patch":{"status":"completed"}}"#
+priv const BACKGROUND_TASKS_CHANGED: str = r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"task-1","task_type":"local_agent"},{"task_id":"task-2","task_type":"local_agent"}]}"#
+
+priv fn a_result(uuid: str) -> Step { .Say(r#"{"type":"result","subtype":"success","duration_ms":100,"duration_api_ms":80,"is_error":false,"num_turns":1,"session_id":"test","total_cost_usd":0.001,"uuid":"UUID"}"#.replace("UUID", uuid)) }
+
+test "query: test_result_with_inflight_task_keeps_stdin_open" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Callbacks.Silent, KeptNotes } {
+        for drain in [TASK_NOTIFICATION, TASK_COMPLETED] {
+            let steps: Vec<Step> = [.Say(ASSISTANT.clone()), .Say(TASK_STARTED.clone()), a_result("uuid-r1"), .Say(drain.clone()), a_result("uuid-r2"), .AwaitEnd]
+            let played = play(steps, Options { mcp_servers: greet_server() })
+            assert played.closed_after == .Some(5)
+            assert results_in(played.messages) == 2
+        }
+    }
+}
+
+priv fn results_in(messages: Vec<Message>) -> u64 {
+    let count: u64 = 0
+    for m in messages { if m is .Result(_) { count += 1 } }
+    count
+}
+
+/// The tasks a run counts after these messages.
+priv fn tasks_after(mut run: RunState, frame: str) -> Vec<str> {
+    let _ = RunState.observe(mut run, value(frame) ?? .Null, 0)
+    [id.clone() for id in run.tasks.items_view()]
+}
+
+test "query: test_track_task_lifecycle_unit" {
+    let run = RunState.new(true, false, 0)
+    let none: Vec<str> = []
+    assert tasks_after(mut run, TASK_STARTED) == ["task-1"]
+    assert tasks_after(mut run, r#"{"type":"system","subtype":"task_updated","task_id":"task-1","patch":{"status":"running"}}"#) == ["task-1"]
+    assert tasks_after(mut run, r#"{"type":"system","subtype":"task_updated","task_id":"task-1","patch":null}"#) == ["task-1"]
+    assert tasks_after(mut run, TASK_COMPLETED) == none
+    assert tasks_after(mut run, TASK_NOTIFICATION) == none
+    assert tasks_after(mut run, r#"{"type":"system","subtype":"task_started"}"#) == none
+}
+
+test "query: test_shell_and_monitor_tasks_never_defer_the_close" {
+    let run = RunState.new(true, false, 0)
+    let none: Vec<str> = []
+    assert tasks_after(mut run, SHELL_TASK_STARTED) == none
+    for kind in ["monitor_mcp", "monitor_ws", "in_process_teammate"] {
+        assert tasks_after(mut run, "{\"type\":\"system\",\"subtype\":\"task_started\",\"task_id\":\"$kind-1\",\"task_type\":\"$kind\"}") == none
+    }
+    assert tasks_after(mut run, r#"{"type":"system","subtype":"task_started","task_id":"unknown-1"}"#) == none
+    assert tasks_after(mut run, TASK_STARTED) == ["task-1"]
+}
+
+test "query: test_background_snapshot_does_not_touch_the_ledger" {
+    let run = RunState.new(true, false, 0)
+    let none: Vec<str> = []
+    assert tasks_after(mut run, BACKGROUND_TASKS_CHANGED) == none
+    assert tasks_after(mut run, TASK_STARTED) == ["task-1"]
+    assert tasks_after(mut run, r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"shell-1","task_type":"local_bash"}]}"#) == ["task-1"]
+    assert tasks_after(mut run, r#"{"type":"system","subtype":"background_tasks_changed","tasks":[]}"#) == ["task-1"]
+    assert tasks_after(mut run, TASK_NOTIFICATION) == none
+}
+
+test "query: test_never_ending_shell_does_not_wedge_stdin_open" {
+    let steps: Vec<Step> = [
+        .Say(ASSISTANT.clone()),
+        .Say(SHELL_TASK_STARTED.clone()),
+        .Say(r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"shell-1","task_type":"local_bash"}]}"#),
+        a_result("uuid-r1"),
+        .AwaitEnd,
+    ]
+    provide { std.sys.Host, std.tasks.PoolTasks, Callbacks.Silent, KeptNotes } {
+        assert play(steps, Options { mcp_servers: greet_server() }, "start the dev server").closed_after == .Some(4)
+    }
+}
+
+/// A report of the session's state, for the SDK only unless `shown`.
+priv fn session_state(state: str, shown: bool = false) -> Step {
+    .Say(r#"{"type":"system","subtype":"session_state_changed","state":"STATE","uuid":"uuid-state-STATE","session_id":"test"MARK}"#.replace("STATE", state).replace("MARK", if shown { "" } else { ",\"sdk_host_only\":true" }))
+}
+
+/// A message of the main thread, or of the subagent this tool call started.
+priv fn assistant_of(parent: str = "") -> Step {
+    let from = if parent.is_empty() { "null" } else { json_str(parent).encode() }
+    .Say(r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Hello!"}],"model":"claude-sonnet-4-20250514"},"parent_tool_use_id":PARENT}"#.replace("PARENT", from))
+}
+
+/// Plays a `query` with a hook, so the CLI's input stays open until the run is over.
+priv fn play_hooked(steps: Vec<Step>, ceiling: Option<str> = .None) -> Played needs { std.sys.Host, std.tasks.Tasks } {
+    let options = with_hook()
+    if ceiling is .Some(ms) { options.env.insert(CEILING_VARIABLE.clone(), ms.clone()) }
+    provide { Callbacks.Silent, KeptNotes } { play(steps, options) }
+}
+
+test "query: test_task_settled_before_result_keeps_stdin_open_until_idle" {
+    let steps: Vec<Step> = [
+        session_state("running"), .Say(TASK_STARTED.clone()), .Say(TASK_NOTIFICATION.clone()), a_result("uuid-r1"), a_result("uuid-r2"), session_state("idle"), .AwaitEnd,
+    ]
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let played = play_hooked(steps)
+        assert played.closed_after == .Some(6)
+        assert kinds(played.messages) == ["system/task_started", "system/task_notification", "result", "result"]
+    }
+}
+
+test "query: test_only_marked_frames_are_dropped" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for shown in [false, true] {
+            let played = play_hooked([session_state("running", shown), a_result("uuid-r1"), session_state("idle", shown), .AwaitEnd])
+            assert played.closed_after == .Some(3)
+            assert kinds(played.messages) == (if shown { ["system/session_state_changed", "result", "system/session_state_changed"] } else { ["result"] })
+        }
+    }
+}
+
+test "query: test_no_state_frames_closes_stdin_at_the_first_result" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert play_hooked([assistant_of(), a_result("uuid-r1"), .AwaitEnd]).closed_after == .Some(2) }
+}
+
+test "query: test_idle_just_before_result_ends_the_run_at_the_result" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert play_hooked([session_state("running"), session_state("idle"), a_result("uuid-r1"), .AwaitEnd]).closed_after == .Some(3)
+    }
+}
+
+test "query: test_idle_before_any_result_does_not_end_the_run" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert play_hooked([session_state("idle"), session_state("running"), a_result("uuid-r1"), session_state("idle"), .AwaitEnd]).closed_after == .Some(4)
+    }
+}
+
+test "query: test_idle_with_a_tracked_task_in_flight_keeps_stdin_open" {
+    let steps: Vec<Step> = [
+        session_state("running"), .Say(TASK_STARTED.clone()), a_result("uuid-r1"), session_state("idle"),
+        .Say(TASK_NOTIFICATION.clone()), session_state("running"), a_result("uuid-r2"), session_state("idle"), .AwaitEnd,
+    ]
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert play_hooked(steps).closed_after == .Some(8) }
+}
+
+test "query: test_async_iterable_prompt_waits_for_idle" {
+    let steps: Vec<Step> = [.Await("\"type\":\"user\""), session_state("running"), a_result("uuid-r1"), session_state("idle"), .AwaitEnd]
+    let prompts: Vec<std.json.Value> = [user_message("Hello", "")]
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Callbacks.Silent, KeptNotes, SessionStore.Memory, ScriptedCli(move steps, answer_text("{}")) } {
+        let count: u64 = 0
+        query_messages(prompts, with_hook()) { mut run => { while run.receive()? is .Some(_) { count += 1 } } }?
+        assert count == 1
+        assert played_at_close() == .Some(4)
+    }
+}
+
+/// Reads until the CLI reports this state.
+priv fn read_to_state(mut client: Client, state: str) needs { Transport, std.Log, std.sys.Clock } fails { Error } {
+    while client.receive()? is .Some(message) {
+        if message is .System(m) && dig(m.data, "state") == json_str(state) { return }
+    }
+}
+
+test "query: test_stream_last_prompt_waits_for_its_own_run" {
+    let steps: Vec<Step> = [
+        .Await("first"), session_state("running"), a_result("uuid-r1"), session_state("idle", true),
+        .Await("second"), .Pause(1_000), session_state("running"), a_result("uuid-r2"), session_state("idle"), .AwaitEnd,
+    ]
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.Log.Null, std.sys.Clock.Test, Callbacks.Silent, KeptNotes, SessionStore.Memory, ScriptedCli(move steps, answer_text("{}")) } {
+            with_client(with_hook()) { mut client => {
+                client.query("first")?
+                read_to_state(mut client, "idle")?
+                client.query("second")?
+                client.end_input()
+                while client.receive()? is .Some(_) {}
+            } }?
+            assert played_at_close() == .Some(9)
+        }
+    }
+}
+
+test "query: test_stream_reopens_for_work_the_cli_takes_up_after_idle" {
+    for wake in ["running", "requires_action"] {
+        let steps: Vec<Step> = [
+            .Await("first"), session_state("running"), a_result("uuid-r1"), session_state("idle"), session_state(wake, true),
+            .Pause(1_000), a_result("uuid-r2"), session_state("idle"), .AwaitEnd,
+        ]
+        provide { std.sys.Host, std.tasks.PoolTasks } {
+            provide { std.Log.Null, std.sys.Clock.Test, Callbacks.Silent, KeptNotes, SessionStore.Memory, ScriptedCli(move steps, answer_text("{}")) } {
+                with_client(with_hook()) { mut client => {
+                    client.query("first")?
+                    read_to_state(mut client, wake)?
+                    client.end_input()
+                    while client.receive()? is .Some(_) {}
+                } }?
+                assert played_at_close() == .Some(8)
+            }
+        }
+    }
+}
+
+test "query: test_ceiling_ends_the_run_with_no_idle" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert play_hooked([session_state("running"), a_result("uuid-r1"), .Pause(99), .AwaitEnd, session_state("idle")], .Some("100")).closed_after == .Some(3)
+        assert play_hooked([session_state("running"), a_result("uuid-r1"), .Pause(101), .AwaitEnd, session_state("idle")], .Some("100")).closed_after == .Some(2)
+    }
+}
+
+test "query: test_main_thread_turn_stops_the_ceiling" {
+    let steps: Vec<Step> = [session_state("running"), a_result("uuid-r1"), assistant_of(), .Pause(300), a_result("uuid-r2"), .Pause(50), .AwaitEnd]
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert play_hooked(steps, .Some("100")).closed_after == .Some(6) }
+}
+
+test "query: test_subagent_messages_do_not_stop_the_ceiling" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert play_hooked([session_state("running"), a_result("uuid-r1"), assistant_of("toolu_agent"), .AwaitEnd], .Some("100")).closed_after == .Some(3)
+    }
+}
+
+test "query: test_requires_action_stops_the_ceiling" {
+    let steps: Vec<Step> = [session_state("running"), a_result("uuid-r1"), session_state("requires_action"), .Pause(300), session_state("running"), .Pause(50), .AwaitEnd]
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert play_hooked(steps, .Some("100")).closed_after == .Some(6) }
+}
+
+test "query: test_ceiling_is_not_armed_mid_turn" {
+    let steps: Vec<Step> = [
+        session_state("running"), a_result("uuid-r1"), assistant_of(), session_state("requires_action"), session_state("running"), .Pause(300), a_result("uuid-r2"), .AwaitEnd,
+    ]
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert play_hooked(steps, .Some("100")).closed_after == .Some(7) }
+}
+
+test "query: test_result_while_answering_a_request_does_not_arm" {
+    let steps: Vec<Step> = [session_state("running"), session_state("requires_action"), a_result("uuid-r1"), .Pause(300), session_state("running"), .Pause(50), .AwaitEnd]
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert play_hooked(steps, .Some("100")).closed_after == .Some(6) }
+}
+
+test "query: test_ceiling_leaves_a_tracked_agent_alone" {
+    let steps: Vec<Step> = [session_state("running"), .Say(TASK_STARTED.clone()), a_result("uuid-r1"), .Pause(350), .Say(TASK_NOTIFICATION.clone()), .Pause(50), .AwaitEnd]
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert play_hooked(steps, .Some("100")).closed_after == .Some(6) }
+}
+
+test "query: test_waits_for_idle_with_no_or_a_huge_ceiling" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for ceiling in ["0", "2147483648", "9".repeat(400)] {
+            // An hour, which is more than the default ceiling.
+            let played = play_hooked([session_state("running"), a_result("uuid-r1"), .Pause(3_600_000), session_state("idle"), .AwaitEnd], .Some(ceiling.clone()))
+            assert played.closed_after == .Some(4)
+        }
+    }
+}
+
+test "query: test_ceiling_ended_stream_reopens_for_a_main_thread_turn" {
+    let steps: Vec<Step> = [
+        .Await("first"), session_state("running"), a_result("uuid-r1"), .Pause(300), assistant_of(), .Pause(50), a_result("uuid-r2"), session_state("idle"), .AwaitEnd,
+    ]
+    let options = with_hook()
+    options.env.insert(CEILING_VARIABLE.clone(), "100")
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.Log.Null, std.sys.Clock.Test, Callbacks.Silent, KeptNotes, SessionStore.Memory, ScriptedCli(move steps, answer_text("{}")) } {
+            with_client(options) { mut client => {
+                client.query("first")?
+                while client.receive()? is .Some(message) { if message is .Assistant(_) { break } }
+                client.end_input()
+                while client.receive()? is .Some(_) {}
+            } }?
+            assert played_at_close() == .Some(8)
+        }
+    }
+}
+
+test "query: test_no_ceiling_is_armed_once_stdin_is_closed" {
+    let running = value(r#"{"type":"system","subtype":"session_state_changed","state":"running"}"#)?
+    let run = RunState.new(true, false, 50)
+    let _ = RunState.observe(mut run, running, 0)
+    let _ = RunState.observe(mut run, value(RESULT)?, 0)
+    assert run.ceiling_at.is_some()
+    RunState.close(mut run)
+    assert run.ceiling_at.is_none()
+    let _ = RunState.observe(mut run, running, 0)
+    let _ = RunState.observe(mut run, value(RESULT)?, 0)
+    assert run.ceiling_at.is_none()
+    assert run.ended
+}
+
+test "query: test_parse" {
+    let cases: Vec<(Option<str>, Option<str>, u64)> = [
+        (.None, .None, 600_000),
+        (.Some("0"), .None, 0),
+        (.Some(" 250 "), .None, 250),
+        (.None, .Some("1234"), 1_234),
+        (.Some("250"), .Some("1234"), 250),
+        (.Some("soon"), .None, 600_000),
+        (.Some("-1"), .None, 600_000),
+        (.Some(""), .Some("1234"), 600_000),
+    ]
+    for (chosen, ambient, expected) in cases {
+        let options = Options {}
+        if chosen is .Some(text) { options.env.insert(CEILING_VARIABLE.clone(), text.clone()) }
+        let environment: Map<str, str> = Map.new()
+        if ambient is .Some(text) { environment.insert(CEILING_VARIABLE.clone(), text.clone()) }
+        assert run_end_ceiling_ms(options, environment) == expected
+    }
+}
+
+/// `query_messages` with one prompt, against a CLI that plays these steps.
+priv fn play_message(steps: Vec<Step>, options: Options, prompt: str) -> (Vec<str>, Vec<std.json.Value>, Option<u64>) needs { std.sys.Host, std.tasks.Tasks, Callbacks, Notes } fails { Error } {
+    let script = steps.clone()
+    let messages: Vec<Message> = []
+    let sent: Vec<std.json.Value> = []
+    let closed_after: Option<u64> = .None
+    provide { std.Log.Null, SessionStore.Memory, ScriptedCli(move script, answer_text("{}")) } {
+        query_messages([value(r#"{"type":"user","message":{"role":"user","content":PROMPT}}"#.replace("PROMPT", json_str(prompt).encode())) ?? .Null], options) { mut run => {
+            while run.receive()? is .Some(message) { messages.push(message) }
+        } }?
+        sent = ScriptControl.sent()
+        closed_after = played_at_close()
+    }
+    (kinds(messages), sent, closed_after)
+}
+
+test "query: test_async_iterable_with_sdk_mcp_servers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Callbacks.Silent, KeptNotes } {
+        let (messages, sent, closed_after) = play_message([.Say(ASSISTANT.clone()), .Say(RESULT.clone())], Options { mcp_servers: greet_server() }, "Hello")?
+        assert messages == ["assistant", "result"]
+        assert closed_after == .Some(2)
+        assert dig(sent[1], "type") == json_str("user")
+        assert dig(sent[1], "message.content") == json_str("Hello")
+    }
+}
+
+test "query: test_async_iterable_mcp_control_requests_succeed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Callbacks.Silent, KeptNotes } {
+        let (messages, sent, _) = play_message(mcp_handshake(), Options { mcp_servers: greet_server() }, "Greet Alice")?
+        assert messages == ["assistant", "result"]
+        assert handshake_succeeded(sent)
+    }
+}
+
+test "query: test_hooks_wait_without_timeout" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert play_hooked([.Pause(3_600_000), .Say(RESULT.clone()), .AwaitEnd]).closed_after == .Some(2) }
+}
+
+test "query: test_no_hooks_closes_immediately" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Callbacks.Silent, KeptNotes } { assert play([.Pause(1_000), .Say(RESULT.clone())], Options {}).closed_after == .Some(0) }
+}
+
+test "query: test_can_use_tool_waits_for_result" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Callbacks.Silent, KeptNotes } {
+        assert play([.Pause(3_600_000), .Say(RESULT.clone()), .AwaitEnd], Options { can_use_tool: true }).closed_after == .Some(2)
+    }
+}
+
+/// A CLI that asks for permission once it has a prompt, and answers once it may go on.
+priv fn permission_gated() -> Vec<Step> {
+    [
+        .Await("\"type\":\"user\""),
+        .Say(r#"{"type":"control_request","request_id":"perm_1","request":{"subtype":"can_use_tool","tool_name":"Write","input":{"file_path":"/tmp/x","content":"hi"},"tool_use_id":"toolu_1"}}"#),
+        .Await("control_response"),
+        .Say(ASSISTANT.clone()),
+        .Say(RESULT.clone()),
+        .AwaitEnd,
+    ]
+}
+
+test "query: test_async_iterable_prompt_with_can_use_tool_waits_for_result" {
+    provide { std.sys.Host, std.tasks.PoolTasks, NotingCallbacks, KeptNotes } {
+        let (messages, sent, closed_after) = play_message(permission_gated(), Options { can_use_tool: true }, "write it")?
+        assert Notes.notes() == ["permission Write"]
+        let replies = of_type(sent, "control_response")
+        assert replies.len() == 1
+        assert dig(replies[0], "response.subtype") == json_str("success")
+        assert dig(replies[0], "response.response.behavior") == json_str("allow")
+        assert messages == ["assistant", "result"]
+        assert closed_after == .Some(5)
+    }
+}
+
+test "query: test_string_prompt_with_can_use_tool_is_supported" {
+    provide { std.sys.Host, std.tasks.PoolTasks, NotingCallbacks, KeptNotes } {
+        let played = play(permission_gated(), Options { can_use_tool: true }, "write it")
+        assert Notes.notes() == ["permission Write"]
+        assert kinds(played.messages) == ["assistant", "result"]
+        assert played.closed_after == .Some(5)
+    }
+}
+
+test "query: test_close_from_same_task_still_works" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Callbacks.Silent, KeptNotes, SessionStore.Memory, ScriptedCli([], answer_text("{}")) } {
+        with_client(Options {}) { mut _client => assert !ScriptControl.is_closed() }?
+        assert ScriptControl.is_closed()
+    }
+}
+
+priv const HOOK_REQUEST: str = r#"{"type":"control_request","request_id":"hook_1","request":{"subtype":"hook_callback","callback_id":"hook_0"}}"#
+
+test "query: test_cancel_request_cancels_inflight_hook" {
+    let steps: Vec<Step> = [
+        .Say(HOOK_REQUEST.clone()), .AwaitNote("hook slow"),
+        .Say(r#"{"type":"control_cancel_request","request_id":"hook_1"}"#), .AwaitNote("slow cancelled"),
+        .Say(RESULT.clone()), .AwaitEnd,
+    ]
+    provide { std.sys.Host, std.tasks.PoolTasks, NotingCallbacks, KeptNotes } {
+        let played = play(steps, hooked(HookMatcher { hooks: ["slow"] }))
+        assert Notes.notes() == ["hook slow", "slow cancelled"]
+        assert of_type(played.sent, "control_response").is_empty()
+        assert kinds(played.messages) == ["result"]
+    }
+}
+
+test "query: test_cancel_request_for_unknown_id_is_noop" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Callbacks.Silent, KeptNotes } {
+        let played = play([.Say(r#"{"type":"control_cancel_request","request_id":"nonexistent"}"#), .Say(ASSISTANT.clone()), .Say(RESULT.clone())], Options {})
+        assert kinds(played.messages) == ["assistant", "result"]
+    }
+}
+
+test "query: test_completed_request_is_removed_from_inflight" {
+    let steps: Vec<Step> = [.Say(HOOK_REQUEST.clone()), .Await("control_response"), .Say(ASSISTANT.clone()), .Say(RESULT.clone())]
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, NotingCallbacks, KeptNotes, SessionStore.Memory, ScriptedCli(move steps, answer_text("{}")) } {
+        with_client(with_hook()) { mut client => {
+            while client.receive()? is .Some(message) { if message is .Result(_) { break } }
+            assert client.active.is_empty()
+        } }?
+        assert Notes.notes() == ["hook check"]
+    }
+}
+
+priv fn exit_1() -> Step { .Break(.Process(ProcessFailure { message: "Command failed with exit code 1", exit_code: .Some(1), stderr: .Some("") })) }
+
+/// An error result with these members, which are JSON text.
+priv fn error_result(subtype: str, more: str = "") -> Step {
+    .Say(r#"{"type":"result","subtype":"SUBTYPE","is_error":true,"num_turns":1,"session_id":"s","duration_ms":1,"duration_api_ms":1,"total_cost_usd":0.0MORE}"#.replace("SUBTYPE", subtype).replace("MORE", if more.is_empty() { "" } else { ",$more" }))
+}
+
+/// Plays the CLI's messages and its exit with status 1.
+priv fn play_failing(steps: Vec<Step>) -> Played needs { std.sys.Host, std.tasks.Tasks } {
+    let all = steps.clone()
+    all.push(exit_1())
+    provide { Callbacks.Silent, KeptNotes } { play(all, Options {}) }
+}
+
+priv fn failure_text(played: Played) -> str { if played.failure is .Some(e) { e.text() } else { "" } }
+
+test "query: test_process_error_after_error_result_uses_result_error_text" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let played = play_failing([error_result("error_max_turns", r#""errors":["Reached maximum number of turns (60)"]"#)])
+        assert failure_text(played).starts_with("Claude Code returned an error result: Reached maximum number of turns (60)")
+        assert played.messages.len() == 1
+        assert played.failure is .Some(.Result(_))
+        if played.failure is .Some(.Result(why)) {
+            assert Error.Result(why.clone()).is_process()
+            assert why.exit_code == .Some(1)
+            assert why.subtype == .Some("error_max_turns")
+            assert why.errors == ["Reached maximum number of turns (60)"]
+            assert dig(why.data, "subtype") == json_str("error_max_turns")
+        }
+    }
+}
+
+test "query: test_api_error_result_uses_result_text_not_success_subtype" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let prose = "API Error: Stream idle timeout - no chunks received"
+        let played = play_failing([error_result("success", r#""errors":[],"result":"PROSE","api_error_status":null,"terminal_reason":"api_error""#.replace("PROSE", prose))])
+        assert failure_text(played).contains("Claude Code returned an error result: $prose")
+        assert !failure_text(played).contains("error result: success")
+        assert played.failure is .Some(.Result(_))
+        if played.failure is .Some(.Result(why)) {
+            assert why.subtype == .Some("success")
+            assert why.terminal_reason == .Some("api_error")
+            assert why.result == .Some(prose)
+            assert why.errors.is_empty()
+            assert why.session_id == .Some("s")
+        }
+    }
+}
+
+test "query: test_api_error_result_without_text_uses_http_status" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert failure_text(play_failing([error_result("success", r#""errors":[],"result":"","api_error_status":529"#)])).contains("Claude Code returned an error result: API error (HTTP 529)")
+    }
+}
+
+test "query: test_blank_errors_fall_back_to_subtype" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert failure_text(play_failing([error_result("error_during_execution", r#""errors":[" "]"#)])).contains("Claude Code returned an error result: error_during_execution")
+    }
+}
+
+test "query: test_malformed_errors_field_does_not_break_reader" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert failure_text(play_failing([error_result("error_during_execution", r#""errors":"boom""#)])).contains("Claude Code returned an error result: boom (")
+        assert failure_text(play_failing([error_result("error_during_execution", r#""errors":42"#)])).contains("Claude Code returned an error result: error_during_execution (")
+    }
+}
+
+test "query: test_non_process_error_type_is_preserved" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Callbacks.Silent, KeptNotes } {
+        assert play([.Break(.Connection { message: "lost the CLI" })], Options {}).failure == .Some(.Connection { message: "lost the CLI" })
+    }
+}
+
+test "query: test_process_error_after_error_result_falls_back_to_subtype" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert failure_text(play_failing([error_result("error_during_execution")])).contains("Claude Code returned an error result: error_during_execution")
+    }
+}
+
+test "query: test_process_error_after_error_result_joins_multiple_errors" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert failure_text(play_failing([error_result("error_during_execution", r#""errors":["tool timed out","ENOENT: missing file"]"#)])).contains("tool timed out; ENOENT: missing file")
+    }
+}
+
+test "query: test_process_error_without_result_keeps_original_message" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert failure_text(play_failing([])).contains("Command failed") }
+}
+
+test "query: test_process_error_after_success_result_keeps_original_message" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let played = play_failing([.Say(RESULT.clone())])
+        assert failure_text(played).contains("Command failed")
+        assert kinds(played.messages) == ["result"]
+    }
+}
+
+test "query: test_process_error_after_error_then_success_result_keeps_original" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let played = play_failing([error_result("error_during_execution"), .Say(RESULT.clone())])
+        assert failure_text(played).contains("Command failed")
+        assert played.messages.len() == 2
+    }
+}
+
+test "query: test_session_state_changed_after_error_result_preserves_replacement" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert failure_text(play_failing([error_result("error_max_turns", r#""errors":["Reached maximum number of turns (10)"]"#), session_state("idle", true)])).contains("Claude Code returned an error result")
+    }
+}
+
+test "query: test_new_turn_after_error_result_keeps_original_message" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let played = play_failing([error_result("error_during_execution"), .Say(r#"{"type":"user","message":{"role":"user","content":"next turn"},"session_id":"s"}"#)])
+        assert failure_text(played).contains("Command failed")
+        assert played.messages.len() == 2
+    }
+}
+
+test "query: test_pending_control_requests_fail_fast_on_replaced_error" {
+    let steps: Vec<Step> = [.Await("interrupt"), error_result("error_max_turns"), exit_1()]
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.Log.Null, std.sys.Clock.Test, Callbacks.Silent, KeptNotes, SessionStore.Memory, ScriptedCli(move steps, answer_text("{}")) } {
+            with_client(Options {}) { mut client => {
+                let asked = try client.interrupt()
+                assert asked is .Err(.Result(_))
+                assert text_of_failure(asked).contains("Claude Code returned an error result")
+                let read = try read_rest(mut client)
+                assert text_of_failure(read).contains("Claude Code returned an error result")
+            } }?
+            assert std.sys.Clock.now() < 1_000_000_000
+        }
+    }
+}
+
+priv fn read_rest(mut client: Client) needs { Transport, std.Log, std.sys.Clock } fails { Error } { while client.receive()? is .Some(_) {} }
+
+test "query: test_pending_initialize_gets_result_error_text" {
+    let refusal = error_result("error_during_execution", r#""errors":["Resume rejected by --resume-drops-turn: nope"]"#)
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Callbacks.Silent, KeptNotes, SessionStore.Memory, ScriptedCli([refusal, exit_1()], "") } {
+        let opened = try open_and_leave(Options {})
+        assert opened is .Err(.Result(_))
+        assert text_of_failure(opened).contains("Claude Code returned an error result: Resume rejected by --resume-drops-turn: nope")
+        if opened is .Err(e) { assert e.exit_code() == .Some(1) }
+        assert ScriptControl.is_closed()
+    }
+}
+
+/// Opens a session and closes it again.
+priv fn open_and_leave(options: Options) needs { Transport, Callbacks, SessionStore, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    with_client(options) { mut _client => {} }?
+}

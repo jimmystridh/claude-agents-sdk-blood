@@ -1,0 +1,96 @@
+namespace claude_agents
+
+/// Launches a background agent that finishes just before the first result and wakes a turn whose
+/// hook needs an answer. With `FAKE_CLI_SCENARIO=stuck` the agent never finishes instead.
+priv const BACKGROUND_CLI: str = r#"
+truthy() { case "$1" in 1|true|yes|on) return 0 ;; esac; return 1; }
+quoted() { if [ -n "$1" ]; then printf '"%s"' "$1"; else printf null; fi; }
+state() {
+    frame='"type":"system","subtype":"session_state_changed","state":"'"$1"'","uuid":"u-'"$1"'","session_id":"s"'
+    if truthy "$CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS"; then echo "{$frame}"
+    elif truthy "$CLAUDE_CODE_SDK_READS_SESSION_STATE"; then echo "{$frame,\"sdk_host_only\":true}"; fi
+}
+assistant() { echo '{"type":"assistant","parent_tool_use_id":null,"session_id":"s","message":{"role":"assistant","model":"m","content":[{"type":"text","text":"'"$1"'"}]}}'; }
+result() { echo '{"type":"result","subtype":"success","duration_ms":1,"duration_api_ms":1,"is_error":false,"num_turns":1,"session_id":"s","result":"'"$1"'"}'; }
+echo '{"type":"system","subtype":"init","session_id":"s","model":"m","cwd":".","tools":[],"mcp_servers":[],"permissionMode":"default","apiKeySource":"none","fake_env":{"CLAUDE_CODE_SDK_READS_SESSION_STATE":'"$(quoted "$CLAUDE_CODE_SDK_READS_SESSION_STATE")"',"CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS":'"$(quoted "$CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS")"'}}'
+while read -r line; do
+    case "$line" in
+    *'"type":"control_request"'*)
+        id=$(printf '%s' "$line" | sed 's/.*"request_id":"\([^"]*\)".*/\1/')
+        echo '{"type":"control_response","response":{"subtype":"success","request_id":"'"$id"'","response":{}}}'
+        ;;
+    *'"type":"user"'*)
+        state running
+        assistant LAUNCHED
+        result LAUNCHED
+        if [ "$FAKE_CLI_SCENARIO" != stuck ]; then
+            assistant writing
+            echo '{"type":"control_request","request_id":"hook-1","request":{"subtype":"hook_callback","callback_id":"hook_0","input":{"hook_event_name":"PreToolUse","tool_name":"Write","tool_input":{}},"tool_use_id":"toolu_1"}}'
+        fi
+        ;;
+    *'"request_id":"hook-1"'*)
+        assistant FINISHED
+        result FINISHED
+        state idle
+        ;;
+    esac
+done
+"#
+
+/// Runs one prompt against the script, in an environment that sets nothing of Claude Code's.
+priv fn run_background_cli(env: Vec<(str, str)>) -> Vec<Message> needs { std.sys.Host, std.tasks.Tasks, Notes } fails { Error, std.sys.IoError } {
+    let messages: Vec<Message> = []
+    provide { std.Log.Null, NotingCallbacks } {
+        provide { NoStore, Transport.Subprocess } {
+            with_folder { folder => {
+                let options = with_hook()
+                options.cli_path = .Some(fake_cli(folder, BACKGROUND_CLI)?)
+                options.env = str_map(env)
+                provide { std.sys.Env.Fixed(only_env([("PATH", "/usr/bin:/bin")])) } { read_all("go", options, mut messages)? }
+            } }?
+        }
+    }
+    messages
+}
+
+priv fn result_texts(messages: Vec<Message>) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in messages { if m is .Result(r) { out.push(r.result.clone() ?? "") } }
+    out
+}
+
+/// The data of the system messages with this subtype.
+priv fn system_data(messages: Vec<Message>, subtype: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for m in messages { if m is .System(s) && s.subtype == subtype { out.push(s.data.clone()) } }
+    out
+}
+
+test "run_end_subprocess: test_follow_up_turn_is_served_and_sdk_frames_stay_hidden" {
+    provide { std.sys.Host, std.tasks.PoolTasks, KeptNotes } {
+        let messages = run_background_cli([])?
+        assert same_json(dig(system_data(messages, "init")[0], "fake_env"), r#"{"CLAUDE_CODE_SDK_READS_SESSION_STATE":"1","CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS":null}"#)?
+        assert result_texts(messages) == ["LAUNCHED", "FINISHED"]
+        assert Notes.notes() == ["hook check"]
+        assert system_data(messages, "session_state_changed").is_empty()
+    }
+}
+
+test "run_end_subprocess: test_caller_who_opted_in_sees_the_frames" {
+    provide { std.sys.Host, std.tasks.PoolTasks, KeptNotes } {
+        let messages = run_background_cli([("CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS", "1")])?
+        assert result_texts(messages) == ["LAUNCHED", "FINISHED"]
+        assert Notes.notes() == ["hook check"]
+        let states: Vec<std.json.Value> = [dig(d, "state") for d in system_data(messages, "session_state_changed")]
+        assert states == [json_str("running"), json_str("idle")]
+    }
+}
+
+test "run_end_subprocess: test_ceiling_closes_stdin_when_idle_never_comes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, KeptNotes } {
+        let started = std.sys.Clock.now()
+        let messages = run_background_cli([("FAKE_CLI_SCENARIO", "stuck"), ("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS", "300")])?
+        assert result_texts(messages) == ["LAUNCHED"]
+        assert std.sys.Clock.now() - started >= 300_000_000
+    }
+}

@@ -1,0 +1,46 @@
+namespace claude_agents
+
+priv const AWAIT_FLAG: str = "--await-initialize"
+
+test "await_initialize: test_cli_path_gets_no_flag" {
+    provide { std.sys.Host } {
+        let cmd = command_for(Options { cli_path: .Some(DEFAULT_CLI.clone()), resume: .Some("0a1b2c3d-0000-4000-8000-000000000000") })?
+        assert cmd[0] == DEFAULT_CLI
+        assert !cmd.contains(AWAIT_FLAG)
+    }
+}
+
+test "await_initialize: test_cli_found_on_path_gets_no_flag" {
+    provide { std.sys.Host } {
+        with_folder { folder => {
+            let cli = write_program("$folder/claude", "#!/bin/sh\n")?
+            provide { std.sys.Env.Fixed(only_env([("PATH", folder.clone())])) } {
+                let cmd = build_command(Options { resume: .Some("0a1b2c3d-0000-4000-8000-000000000000") }, find_cli()?, current_environment(), .Posix)?
+                assert cmd[0] == cli
+                assert !cmd.contains(AWAIT_FLAG)
+            }
+        } }?
+    }
+}
+
+test "await_initialize: test_extra_args_can_set_the_flag" {
+    provide { std.sys.Host } {
+        let cmd = command_for(Options { cli_path: .Some(DEFAULT_CLI.clone()), resume: .Some("0a1b2c3d-0000-4000-8000-000000000000"), extra_args: flags([("await-initialize", .None)]) })?
+        let given: Vec<str> = [a.clone() for a in cmd if a == AWAIT_FLAG]
+        assert given.len() == 1
+    }
+}
+
+test "await_initialize: test_initialize_is_the_first_stdin_line" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Callbacks.Silent, KeptNotes } {
+        let (_, streamed, _) = play_message([.Say(RESULT.clone())], Options {}, "hello")?
+        for sent in [play([.Say(RESULT.clone())], Options {}, "hello").sent, streamed] {
+            assert dig(sent[0], "type") == json_str("control_request")
+            assert dig(sent[0], "request.subtype") == json_str("initialize")
+        }
+        provide { std.Log.Null, SessionStore.Memory, ScriptedCli([], answer_text("{}")) } {
+            with_client(Options {}) { mut client => client.query("hello")? }?
+            assert dig(ScriptControl.sent()[0], "request.subtype") == json_str("initialize")
+        }
+    }
+}

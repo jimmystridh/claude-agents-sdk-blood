@@ -1,0 +1,242 @@
+namespace claude_agents
+
+/// The base set of built-in tools.
+@derive(Eq, Show)
+pub enum Tools {
+    /// These tools only; an empty list turns every built-in tool off.
+    Only(Vec<str>)
+    /// Claude Code's default tools.
+    ClaudeCode
+}
+
+@derive(Eq, Show)
+pub enum SystemPrompt {
+    /// A prompt of your own.
+    Text(str)
+    /// A prompt of your own that can also set `snapshot`.
+    Custom { prompt: str, snapshot: Option<bool> = .None }
+    /// Claude Code's prompt, with your instructions added.
+    ClaudeCode {
+        append: Option<str> = .None
+        /// Moves per-user parts (directory, memory, git status) to the first message, so many users
+        /// share one cached prompt. Older CLIs ignore it.
+        exclude_dynamic_sections: Option<bool> = .None
+        /// Whether the session keeps the prompt it recorded on its first request. Needs Claude Code
+        /// 2.1.257.
+        snapshot: Option<bool> = .None
+    }
+    /// A prompt read from a file.
+    File { path: str }
+}
+
+/// Skills for the main session. It hides the others from the model's list; it is not a sandbox.
+@derive(Eq, Show)
+pub enum Skills {
+    /// Every skill the CLI finds.
+    All
+    /// These, by exact name or `plugin:skill`; an empty list hides them all.
+    Only(Vec<str>)
+}
+
+@derive(Copy, Eq, Show)
+pub enum ThinkingDisplay { Summarized, Omitted }
+
+@derive(Copy, Eq, Show)
+pub enum Thinking {
+    /// Claude decides when and how much to think.
+    Adaptive { display: Option<ThinkingDisplay> = .None }
+    /// A fixed token budget, for older models.
+    Enabled { budget_tokens: i64, display: Option<ThinkingDisplay> = .None }
+    Disabled
+}
+
+@derive(Copy, Eq, Show)
+pub enum Effort { Low, Medium, High, Xhigh, Max }
+
+pub fn Effort.as_str(e: Effort) -> str {
+    match e { .Low => "low", .Medium => "medium", .High => "high", .Xhigh => "xhigh", .Max => "max" }
+}
+
+/// Which settings files to load: the user's, the project's or the project's local ones.
+@derive(Copy, Eq, Show)
+pub enum SettingSource { User, Project, Local }
+
+pub fn SettingSource.as_str(s: SettingSource) -> str {
+    match s { .User => "user", .Project => "project", .Local => "local" }
+}
+
+/// A subagent Claude can start with the Agent tool.
+@derive(Eq)
+pub struct AgentDefinition {
+    pub description: str
+    pub prompt: str
+    /// Putting `Skill` here is deprecated; use `skills`.
+    pub tools: Option<Vec<str>> = .None
+    pub disallowed_tools: Option<Vec<str>> = .None
+    /// `sonnet`, `opus`, `haiku`, `inherit` or a full model id.
+    pub model: Option<str> = .None
+    pub skills: Option<Vec<str>> = .None
+    pub memory: Option<SettingSource> = .None
+    /// Server names, or objects mapping a name to its configuration.
+    pub mcp_servers: Option<Vec<std.json.Value>> = .None
+    pub initial_prompt: Option<str> = .None
+    pub max_turns: Option<i64> = .None
+    pub background: Option<bool> = .None
+    pub effort: Option<AgentEffort> = .None
+    pub permission_mode: Option<PermissionMode> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum AgentEffort { Level(Effort), Tokens(i64) }
+
+pub fn AgentDefinition.to_json(a: AgentDefinition) -> std.json.Value {
+    let out = std.json.object()
+    out.push("description", json_str(a.description))
+    out.push("prompt", json_str(a.prompt))
+    push_strs_if(mut out, "tools", a.tools)
+    push_strs_if(mut out, "disallowedTools", a.disallowed_tools)
+    push_str_if(mut out, "model", a.model)
+    push_strs_if(mut out, "skills", a.skills)
+    if a.memory is .Some(m) { out.push("memory", json_str(m.as_str())) }
+    if a.mcp_servers is .Some(servers) { out.push("mcpServers", json_list(servers)) }
+    push_str_if(mut out, "initialPrompt", a.initial_prompt)
+    push_i64_if(mut out, "maxTurns", a.max_turns)
+    push_bool_if(mut out, "background", a.background)
+    match a.effort {
+        .Some(.Level(e)) => out.push("effort", json_str(e.as_str())),
+        .Some(.Tokens(n)) => out.push("effort", std.json.Value.from_i64(n)),
+        .None => {},
+    }
+    if a.permission_mode is .Some(m) { out.push("permissionMode", json_str(m.as_str())) }
+    out.finish()
+}
+
+/// MCP servers for the session.
+@derive(Eq)
+pub enum McpServers {
+    Named(Map<str, McpServerConfig>)
+    /// The path of an MCP configuration file, or its JSON text, passed on as it is.
+    Config(str)
+}
+
+@derive(Eq)
+pub enum McpServerConfig {
+    Stdio { command: str, args: Vec<str> = [], env: Map<str, str> = Map.new() }
+    Sse { url: str, headers: Map<str, str> = Map.new() }
+    Http { url: str, headers: Map<str, str> = Map.new() }
+    /// Tools that run in this program, through `Callbacks.call_tool`.
+    Sdk(SdkMcpServer)
+    /// An MCP server this program runs itself, through `Callbacks.mcp_message`.
+    Custom { name: str }
+}
+
+/// When transcript entries go to the session store.
+@derive(Copy, Eq, Show)
+pub enum StoreFlush {
+    /// Once a turn, or when 500 entries or 1 MiB are waiting.
+    Batched
+    /// After every message.
+    Eager
+}
+
+/// Everything about a session. `Options {}` is the CLI's own defaults.
+@derive(Eq)
+pub struct Options {
+    /// Which built-in tools exist at all. To skip the prompt for some, use `allowed_tools`.
+    pub tools: Option<Tools> = .None
+    /// Tools that run without asking.
+    pub allowed_tools: Vec<str> = []
+    pub system_prompt: Option<SystemPrompt> = .None
+    pub mcp_servers: McpServers = .Named(Map.new())
+    /// Uses only `mcp_servers` and no other MCP configuration.
+    pub strict_mcp_config: bool = false
+    pub permission_mode: Option<PermissionMode> = .None
+    /// Goes on with the latest conversation of this directory. Not together with `resume`.
+    pub continue_conversation: bool = false
+    /// The session to go on with.
+    pub resume: Option<str> = .None
+    /// A UUID for the new session. With `resume` or `continue_conversation` it also needs `fork_session`.
+    pub session_id: Option<str> = .None
+    pub max_turns: Option<i64> = .None
+    /// Stops the run with an `error_max_budget_usd` result once it has cost this much.
+    pub max_budget_usd: Option<f64> = .None
+    /// Tools the model never sees.
+    pub disallowed_tools: Vec<str> = []
+    pub model: Option<str> = .None
+    pub fallback_model: Option<str> = .None
+    pub betas: Vec<str> = []
+    /// The MCP tool that answers permission prompts. Not together with `can_use_tool`.
+    pub permission_prompt_tool_name: Option<str> = .None
+    pub cwd: Option<str> = .None
+    /// The Claude Code executable; found on the system when left out.
+    pub cli_path: Option<str> = .None
+    /// A settings file, or its JSON text. With `sandbox` set, the two are merged.
+    pub settings: Option<str> = .None
+    pub add_dirs: Vec<str> = []
+    /// Environment for the CLI, over the one it inherits.
+    pub env: Map<str, str> = Map.new()
+    /// More CLI flags, named without `--`; `.None` for a flag without a value.
+    pub extra_args: Map<str, Option<str>> = Map.new()
+    /// The longest message the CLI may send, in bytes; 1 MiB when left out.
+    pub max_buffer_size: Option<u64> = .None
+    /// Sends the CLI's standard error to `Callbacks.stderr`.
+    pub stderr: bool = false
+    /// Asks `Callbacks.can_use_tool` about calls that would prompt. Calls that are already allowed
+    /// never reach it; use a `PreToolUse` hook to see every call.
+    pub can_use_tool: bool = false
+    /// Hooks by event name, such as `PreToolUse`. The CLI runs those of one event at the same time.
+    pub hooks: Map<str, Vec<HookMatcher>> = Map.new()
+    /// Sends `StreamEvent` messages while Claude writes.
+    pub include_partial_messages: bool = false
+    /// Sends a `SystemMessage` with `HookEvent` detail for each hook.
+    pub include_hook_events: bool = false
+    /// Sends the text and thinking of subagents too, not just their tool use.
+    pub forward_subagent_text: bool = false
+    /// Delivers prompts exactly as written: no `@path` expansion and no slash commands. Use it for
+    /// text the user did not type. Needs Claude Code 2.1.248.
+    pub verbatim_prompts: bool = false
+    /// Makes `Client.receive_response` wait for background subagents, not just the first result.
+    /// Needs Claude Code 2.1.284.
+    pub wait_for_background_agents: bool = false
+    /// Gives a resumed session a new id.
+    pub fork_session: bool = false
+    /// With `resume`: loads the conversation only up to this message.
+    pub resume_session_at: Option<str> = .None
+    /// With `resume_session_at`: the prompt whose turn this drops. The CLI refuses when it would
+    /// drop anything else.
+    pub resume_drops_turn: Option<str> = .None
+    pub agents: Option<Map<str, AgentDefinition>> = .None
+    /// All of them when left out; an empty list loads none, which is right for untrusted
+    /// directories.
+    pub setting_sources: Option<Vec<SettingSource>> = .None
+    pub skills: Option<Skills> = .None
+    /// Limits for Bash commands: a `SandboxSettings` as JSON. A key set here wins over the same key
+    /// in `settings`, but lists that forbid something are joined, and settings that would undo a
+    /// limit set here are dropped.
+    pub sandbox: Option<std.json.Value> = .None
+    /// Directories of local plugins.
+    pub plugins: Vec<str> = []
+    /// Deprecated: use `thinking`, which wins over it.
+    pub max_thinking_tokens: Option<i64> = .None
+    pub thinking: Option<Thinking> = .None
+    pub effort: Option<Effort> = .None
+    /// The shape of structured answers, such as `{"type": "json_schema", "schema": {..}}`.
+    pub output_format: Option<std.json.Value> = .None
+    /// Keeps copies of changed files for `Client.rewind_files`.
+    pub enable_file_checkpointing: bool = false
+    /// Copies the transcript to the `SessionStore` in scope, and resumes from it.
+    pub session_store: bool = false
+    pub session_store_flush: StoreFlush = .Batched
+    /// How long each store call may take while resuming, in milliseconds.
+    pub load_timeout_ms: u64 = 60_000
+    /// Tokens the model may plan with.
+    pub task_budget: Option<i64> = .None
+    /// Your app, such as `my-app/1.0.0`, for the API's user agent. Empty text sends none.
+    pub client_app: Option<str> = .None
+    /// Asks `can_use_tool` about calls auto mode can't check, instead of refusing them. Only for
+    /// callbacks a person answers. Needs Claude Code 2.1.339.
+    pub ask_when_auto_mode_cannot_check: bool = false
+    /// The span the CLI's own traces belong under. It replaces an inherited `TRACEPARENT`, and `env`
+    /// wins over it.
+    pub trace: Option<std.log.SpanContext> = .None
+}

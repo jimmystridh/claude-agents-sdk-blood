@@ -1,0 +1,231 @@
+namespace claude_agents
+
+/// What the SDK relies on from a `SessionStore`. To test a store, give each contract a new one:
+///
+/// ```
+/// for contract in StoreContract.all() {
+///     provide { MyStore() } { contract.check()? }
+/// }
+/// ```
+///
+/// What a store leaves out (`.NotSupported`) isn't checked.
+@derive(Copy, Eq, Show)
+pub enum StoreContract {
+    KeepsOrder
+    UnknownKeyIsNone
+    AppendsInOrder
+    EmptyAppendChangesNothing
+    SubpathsAreApart
+    ProjectsAreApart
+    ListsSessions
+    ListsNoSubpathsAsSessions
+    DeletesSessions
+    DeletesSubpathsWithTheirSession
+    DeletesSubpathsAlone
+    ListsSubpaths
+    ListsNoSessionAsSubpath
+    KeepsSummaries
+}
+
+/// The operations a store may leave out.
+@derive(Copy, Eq, Show)
+pub enum StoreContract.Optional { ListSessions, ListSessionSummaries, Delete, ListSubkeys }
+
+/// The store breaks a contract, or failed while it was checked.
+@derive(Eq, Show)
+pub struct StoreContract.Broken { pub contract: StoreContract, pub message: str }
+
+pub fn StoreContract.all() -> Vec<StoreContract> {
+    [
+        .KeepsOrder, .UnknownKeyIsNone, .AppendsInOrder, .EmptyAppendChangesNothing, .SubpathsAreApart, .ProjectsAreApart, .ListsSessions,
+        .ListsNoSubpathsAsSessions, .DeletesSessions, .DeletesSubpathsWithTheirSession, .DeletesSubpathsAlone, .ListsSubpaths, .ListsNoSessionAsSubpath, .KeepsSummaries,
+    ]
+}
+
+/// Checks this contract with the store provided, which must be empty. `skipped` leaves out operations
+/// the store has.
+pub fn StoreContract.check(contract: StoreContract, skipped: Vec<StoreContract.Optional> = []) needs { SessionStore } fails { StoreContract.Broken } {
+    let checked = try check_contract(contract, skipped)
+    if checked is .Err(message) { fail StoreContract.Broken { contract, message: message.text.clone() } }
+}
+
+priv struct Breach { text: str }
+
+priv fn expect(kept: bool, rule: str) fails { Breach } { if !kept { fail Breach { text: rule.clone() } } }
+
+priv fn check_contract(contract: StoreContract, skipped: Vec<StoreContract.Optional>) needs { SessionStore } fails { Breach } {
+    let main = SessionKey { project_key: "proj", session_id: "sess" }
+    let first = subagent_of(main, "agent-1")
+    let second = subagent_of(main, "agent-2")
+    match contract {
+        .KeepsOrder => {
+            stored_append(main, [contract_entry("b", 1), contract_entry("a", 2)])?
+            expect(holds(main, [contract_entry("b", 1), contract_entry("a", 2)])?, "load() gives the entries in the order they were appended")?
+        },
+        .UnknownKeyIsNone => {
+            expect(stored_load(SessionKey { project_key: "proj", session_id: "nope" })?.is_none(), "load() of an unknown session is .None")?
+            stored_append(main, [contract_entry("x", 1)])?
+            expect(stored_load(SessionKey { project_key: "proj", session_id: "sess", subpath: .Some("nope") })?.is_none(), "load() of an unknown subpath is .None")?
+        },
+        .AppendsInOrder => {
+            stored_append(main, [contract_entry("z", 1)])?
+            stored_append(main, [contract_entry("a", 2), contract_entry("m", 3)])?
+            stored_append(main, [contract_entry("b", 4)])?
+            expect(holds(main, [contract_entry("z", 1), contract_entry("a", 2), contract_entry("m", 3), contract_entry("b", 4)])?, "later appends come after earlier ones")?
+        },
+        .EmptyAppendChangesNothing => {
+            stored_append(main, [contract_entry("a", 1)])?
+            stored_append(main, [])?
+            expect(holds(main, [contract_entry("a", 1)])?, "append() of nothing changes nothing")?
+        },
+        .SubpathsAreApart => {
+            stored_append(main, [contract_entry("m", 1)])?
+            stored_append(first, [contract_entry("s", 1)])?
+            expect(holds(main, [contract_entry("m", 1)])? && holds(first, [contract_entry("s", 1)])?, "a subpath has entries of its own")?
+        },
+        .ProjectsAreApart => {
+            let a = SessionKey { project_key: "A", session_id: "s1" }
+            let b = SessionKey { project_key: "B", session_id: "s1" }
+            stored_append(a, [contract_entry("A", 1)])?
+            stored_append(b, [contract_entry("B", 1)])?
+            expect(holds(a, [contract_entry("A", 1)])? && holds(b, [contract_entry("B", 1)])?, "the same session id in two projects is two sessions")?
+            if stored_list("A", skipped)? is .Some(sessions) { expect(sessions.len() == 1, "list_sessions() gives the sessions of one project")? }
+            if stored_list("B", skipped)? is .Some(sessions) { expect(sessions.len() == 1, "list_sessions() gives the sessions of one project")? }
+        },
+        .ListsSessions => {
+            for (project, session) in [("proj", "a"), ("proj", "b"), ("other", "c")] { stored_append(SessionKey { project_key: project.clone(), session_id: session.clone() }, [contract_entry("e", 1)])? }
+            let .Some(sessions) = stored_list("proj", skipped)? else { return }
+            let ids: Vec<str> = [s.session_id.clone() for s in sessions]
+            ids.sort()
+            expect(ids == ["a", "b"], "list_sessions() gives every session of the project")?
+            for s in sessions { expect(is_in_ms(s.modified), "list_sessions() gives times in milliseconds since 1970")? }
+            expect((stored_list("never-appended-project", skipped)? ?? []).is_empty(), "list_sessions() of an unknown project is empty")?
+        },
+        .ListsNoSubpathsAsSessions => {
+            stored_append(main, [contract_entry("e", 1)])?
+            stored_append(first, [contract_entry("e", 1)])?
+            let .Some(sessions) = stored_list("proj", skipped)? else { return }
+            expect(sessions.len() == 1 && sessions[0].session_id == "sess", "list_sessions() leaves subagents out")?
+        },
+        .DeletesSessions => {
+            if !stored_delete(SessionKey { project_key: "proj", session_id: "never-written" }, skipped)? { return }
+            stored_append(main, [contract_entry("e", 1)])?
+            let _ = stored_delete(main, skipped)?
+            expect(stored_load(main)?.is_none(), "load() of a deleted session is .None")?
+        },
+        .DeletesSubpathsWithTheirSession => {
+            let other = SessionKey { project_key: "proj", session_id: "sess2" }
+            let elsewhere = SessionKey { project_key: "other-proj", session_id: "sess" }
+            for key in [main.clone(), first.clone(), second.clone(), other.clone(), elsewhere.clone()] { stored_append(key, [contract_entry("e", 1)])? }
+            if !stored_delete(main, skipped)? { return }
+            for key in [main.clone(), first, second] { expect(stored_load(key)?.is_none(), "delete() of a session removes its subpaths")? }
+            for key in [other, elsewhere] { expect((stored_load(key)? ?? []).len() == 1, "delete() leaves other sessions and projects alone")? }
+            expect((stored_subkeys(main, skipped)? ?? []).is_empty(), "a deleted session has no subpaths")?
+            for s in stored_list("proj", skipped)? ?? [] { expect(s.session_id != "sess", "list_sessions() leaves deleted sessions out")? }
+        },
+        .DeletesSubpathsAlone => {
+            for key in [main.clone(), first.clone(), second.clone()] { stored_append(key, [contract_entry("e", 1)])? }
+            if !stored_delete(first, skipped)? { return }
+            expect(stored_load(first)?.is_none(), "delete() of a subpath removes it")?
+            for key in [second, main.clone()] { expect((stored_load(key)? ?? []).len() == 1, "delete() of a subpath removes nothing else")? }
+            if stored_subkeys(main, skipped)? is .Some(paths) { expect(paths == ["subagents/agent-2"], "list_subkeys() leaves deleted subpaths out")? }
+        },
+        .ListsSubpaths => {
+            for key in [main.clone(), first, second, subagent_of(SessionKey { project_key: "proj", session_id: "other-sess" }, "agent-x")] { stored_append(key, [contract_entry("e", 1)])? }
+            let .Some(paths) = stored_subkeys(main, skipped)? else { return }
+            paths.sort()
+            expect(paths == ["subagents/agent-1", "subagents/agent-2"], "list_subkeys() gives the subpaths of one session")?
+        },
+        .ListsNoSessionAsSubpath => {
+            stored_append(main, [contract_entry("e", 1)])?
+            expect((stored_subkeys(main, skipped)? ?? []).is_empty(), "list_subkeys() leaves the session itself out")?
+            expect((stored_subkeys(SessionKey { project_key: "proj", session_id: "never-appended" }, skipped)? ?? []).is_empty(), "list_subkeys() of an unknown session is empty")?
+        },
+        .KeepsSummaries => check_summaries(skipped)?,
+    }
+}
+
+priv fn check_summaries(skipped: Vec<StoreContract.Optional>) needs { SessionStore } fails { Breach } {
+    let key = SessionKey { project_key: "proj", session_id: "summ-sess" }
+    stored_append(key, [titled_entry("2024-01-01T00:00:00.000Z", "first"), titled_entry("2024-01-01T00:00:01.000Z", "")])?
+    stored_append(key, [titled_entry("2024-01-01T00:00:02.000Z", "second")])?
+    stored_append(SessionKey { project_key: "other", session_id: "elsewhere" }, [titled_entry("2024-01-01T00:00:00.000Z", "")])?
+    let .Some(summaries) = stored_summaries("proj", skipped)? else { return }
+    expect(summaries.len() == 1 && summaries[0].session_id == "summ-sess", "list_session_summaries() gives the sessions of one project")?
+    let summary = summaries[0].clone()
+    expect(is_in_ms(summary.modified), "list_session_summaries() gives times in milliseconds since 1970")?
+    for s in stored_list("proj", skipped)? ?? [] { expect(s.session_id != "summ-sess" || summary.modified >= s.modified, "a summary's time is the time list_sessions() has for the session")? }
+    expect(summary.data.is_object(), "a summary's data is the object fold_session_summary() made")?
+    let folded = fold_session_summary(.Some(summary.clone()), key, [titled_entry("2024-01-01T00:00:03.000Z", "")])
+    expect(folded.session_id == "summ-sess" && folded.modified == summary.modified, "a summary can be folded further")?
+    stored_append(subagent_of(key, "agent-1"), [titled_entry("2024-01-01T00:00:09.000Z", "subagent")])?
+    let after = stored_summaries("proj", skipped)? ?? []
+    expect(after.len() == 1 && json_same(after[0].data, summary.data), "a subagent changes no summary")?
+    expect((stored_summaries("never-appended-project", skipped)? ?? []).is_empty(), "list_session_summaries() of an unknown project is empty")?
+    if stored_delete(key, skipped)? { expect((stored_summaries("proj", skipped)? ?? []).is_empty(), "a deleted session has no summary")? }
+}
+
+/// After September 2001, so not in seconds.
+priv fn is_in_ms(time: i64) -> bool { time > 1_000_000_000_000 }
+
+priv fn subagent_of(session: SessionKey, agent: str) -> SessionKey { SessionKey { project_key: session.project_key.clone(), session_id: session.session_id.clone(), subpath: .Some("subagents/$agent") } }
+
+priv fn contract_entry(id: str, n: i64) -> std.json.Value {
+    let entry = std.json.object()
+    entry.push("type", json_str("x"))
+    entry.push("uuid", json_str(id))
+    entry.push("n", std.json.Value.from_i64(n))
+    entry.finish()
+}
+
+priv fn titled_entry(timestamp: str, title: str) -> std.json.Value {
+    let entry = std.json.object()
+    entry.push("type", json_str("x"))
+    entry.push("timestamp", json_str(timestamp))
+    if !title.is_empty() { entry.push("customTitle", json_str(title)) }
+    entry.finish()
+}
+
+priv fn store_breach(e: SessionStore.Error) -> Breach { Breach { text: "The store failed: ${e.text()}" } }
+
+priv fn stored_append(key: SessionKey, entries: Vec<std.json.Value>) needs { SessionStore } fails { Breach } {
+    let added = try SessionStore.append(key, entries)
+    if added is .Err(e) { fail store_breach(e) }
+}
+
+priv fn stored_load(key: SessionKey) -> Option<Vec<std.json.Value>> needs { SessionStore } fails { Breach } {
+    let loaded = try SessionStore.load(key)
+    match loaded {
+        .Ok(entries) => entries,
+        .Err(e) => fail store_breach(e),
+    }
+}
+
+priv fn holds(key: SessionKey, entries: Vec<std.json.Value>) -> bool needs { SessionStore } fails { Breach } {
+    let .Some(loaded) = stored_load(key)? else { return false }
+    json_same(json_list(loaded), json_list(entries))
+}
+
+/// The answer to an optional operation, or `.None` when the store leaves it out.
+priv fn if_supported<T>(move answer: Result<T, SessionStore.Error>) -> Option<T> fails { Breach } {
+    match answer {
+        .Ok(value) => .Some(move value),
+        .Err(e) => if e is .NotSupported { .None } else { fail store_breach(e) },
+    }
+}
+
+priv fn stored_list(project: str, skipped: Vec<StoreContract.Optional>) -> Option<Vec<StoredSession>> needs { SessionStore } fails { Breach } {
+    if skipped.contains(.ListSessions) { .None } else { if_supported<Vec<StoredSession>>(try SessionStore.list_sessions(project))? }
+}
+
+priv fn stored_summaries(project: str, skipped: Vec<StoreContract.Optional>) -> Option<Vec<SessionSummary>> needs { SessionStore } fails { Breach } {
+    if skipped.contains(.ListSessionSummaries) { .None } else { if_supported<Vec<SessionSummary>>(try SessionStore.list_session_summaries(project))? }
+}
+
+priv fn stored_delete(key: SessionKey, skipped: Vec<StoreContract.Optional>) -> bool needs { SessionStore } fails { Breach } {
+    if skipped.contains(.Delete) { false } else { if_supported<()>(try SessionStore.delete(key))?.is_some() }
+}
+
+priv fn stored_subkeys(key: SessionKey, skipped: Vec<StoreContract.Optional>) -> Option<Vec<str>> needs { SessionStore } fails { Breach } {
+    if skipped.contains(.ListSubkeys) { .None } else { if_supported<Vec<str>>(try SessionStore.list_subkeys(key))? }
+}

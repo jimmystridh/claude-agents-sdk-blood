@@ -1,0 +1,438 @@
+namespace claude_agents
+
+priv fn stored_info(session: u64) -> Option<SessionInfo> needs { SessionStore, std.sys.Fs, std.sys.Clock } fails { Error } { stored_session_info(uuid_of(session), .Some(STORE_DIR.clone()))? }
+
+priv fn stored_messages(session_id: str, limit: Option<u64> = .None, offset: u64 = 0) -> Vec<SessionMessage> needs { SessionStore, std.sys.Fs } fails { Error } { stored_session_messages(session_id, .Some(STORE_DIR.clone()), limit, offset)? }
+
+priv fn stored_agents(session_id: str) -> Vec<str> needs { SessionStore, std.sys.Fs } fails { Error } { list_stored_subagents(session_id, .Some(STORE_DIR.clone()))? }
+
+priv fn stored_agent_messages(session_id: str, agent: str) -> Vec<SessionMessage> needs { SessionStore, std.sys.Fs } fails { Error } { stored_subagent_messages(session_id, agent, .Some(STORE_DIR.clone()))? }
+
+priv fn rename_kept(session_id: str, title: str) needs { SessionStore, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } { rename_stored_session(session_id, title, .Some(STORE_DIR.clone()))? }
+
+priv fn tag_kept(session_id: str, tag: Option<str>) needs { SessionStore, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } { tag_stored_session(session_id, tag, .Some(STORE_DIR.clone()))? }
+
+priv fn fork_kept(session_id: str, up_to: Option<str> = .None, title: Option<str> = .None) -> str needs { SessionStore, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } { fork_stored_session(session_id, .Some(STORE_DIR.clone()), up_to, title)? }
+
+/// The entries of a session in the store by its id.
+priv fn kept_entries(session_id: str) -> Vec<std.json.Value> needs { SessionStore.MemoryControl, std.sys.Fs } { SessionStore.MemoryControl.entries(stored_key(session_id, .Some(STORE_DIR.clone()))) }
+
+priv fn newest_entry(entries: Vec<std.json.Value>) -> std.json.Value { entries[entries.len() - 1].clone() }
+
+test "session_helpers_store: test_lists_seeded_sessions_sorted_by_mtime" {
+    provide { IsolatedStore } {
+        for i in 1..=2 { let _ = seed_chain(i)? }
+        let sessions = stored()?
+        assert session_ids(sessions) == [uuid_of(2), uuid_of(1)]
+        for s in sessions {
+            assert s.summary == "prompt 0"
+            assert s.first_prompt == .Some("prompt 0")
+        }
+        assert sessions[0].last_modified > sessions[1].last_modified
+    }
+}
+
+test "session_helpers_store: test_limit_and_offset" {
+    provide { IsolatedStore } {
+        for i in 1..=3 { let _ = seed_chain(i)? }
+        assert session_ids(stored(.Some(2), 1)?) == [uuid_of(2), uuid_of(1)]
+    }
+}
+
+test "session_helpers_store: test_raises_when_store_lacks_list_sessions" {
+    provide { Isolated, std.tasks.PoolTasks, MinimalStore } { assert (try stored()) is .Err(.Invalid { message }) && message.contains("list_sessions") }
+}
+
+test "session_helpers_store: test_drops_sidechain_sessions" {
+    provide { IsolatedStore } {
+        put(1, [entry_line("user", "u1", "", "s", "hello world", "")])?
+        put(2, [entry_line("user", "u2", "", "s", "internal", "\"isSidechain\": true")])?
+        let sessions = stored()?
+        assert session_ids(sessions) == [uuid_of(1)]
+        assert sessions[0].summary == "hello world"
+    }
+}
+
+test "session_helpers_store: test_limit_offset_applied_after_sidechain_filter" {
+    provide { IsolatedStore } {
+        for i in 1..=5 { let _ = seed_chain(i, 1)? }
+        for i in 6..=8 { put(i, [entry_line("user", "u", "", "s", "sidechain", "\"isSidechain\": true")])? }
+        provide { WatchedStore(StoreRules { summaries: .NotSupported }) } {
+            assert session_ids(stored(.Some(5))?) == [uuid_of(5), uuid_of(4), uuid_of(3), uuid_of(2), uuid_of(1)]
+            assert session_ids(stored(.Some(5), 2)?) == [uuid_of(3), uuid_of(2), uuid_of(1)]
+        }
+    }
+}
+
+test "session_helpers_store: test_adapter_load_error_degrades_row" {
+    provide { IsolatedStore } {
+        for i in 1..=2 { let _ = seed_chain(i)? }
+        provide { WatchedStore(StoreRules { summaries: .NotSupported, failing: [uuid_of(2)] }) } {
+            let sessions = stored()?
+            assert session_ids(sessions) == [uuid_of(2), uuid_of(1)]
+            assert sessions[0].summary == ""
+            assert sessions[1].summary == "prompt 0"
+        }
+    }
+}
+
+test "session_helpers_store: test_load_concurrency_is_bounded" {
+    provide { IsolatedStore } {
+        for i in 0..3 * LOADS_AT_ONCE { put(i, [said("p$i")])? }
+        provide { WatchedStore(StoreRules { summaries: .NotSupported, gate: LOADS_AT_ONCE }) } {
+            assert stored()?.len() == 3 * LOADS_AT_ONCE
+            assert StoreWatch.most_at_once() == LOADS_AT_ONCE
+        }
+    }
+}
+
+test "session_helpers_store: test_returns_info_for_seeded_session" {
+    provide { IsolatedStore } {
+        let _ = seed_chain(1)?
+        let info = stored_info(1)?
+        assert info is .Some(_)
+        if info is .Some(i) {
+            assert i.session_id == uuid_of(1)
+            assert i.summary == "prompt 0"
+            assert i.created_at == .Some(1_704_067_200_000)
+            assert i.last_modified == 1_704_067_201_000
+        }
+    }
+}
+
+test "session_helpers_store: test_returns_none_for_unknown" { provide { IsolatedStore } { assert stored_info(1)?.is_none() } }
+
+test "session_helpers_store: test_reflects_custom_title" {
+    provide { IsolatedStore } {
+        let _ = seed_chain(1)?
+        rename_kept(uuid_of(1), "My Title")?
+        let info = stored_info(1)?
+        assert info is .Some(_)
+        if info is .Some(i) {
+            assert i.custom_title == .Some("My Title")
+            assert i.summary == "My Title"
+        }
+    }
+}
+
+test "session_helpers_store: test_cwd_falls_back_to_directory_when_entries_lack_cwd" {
+    provide { IsolatedStore } {
+        let _ = seed_chain(1)?
+        let path = canonical_path(STORE_DIR)
+        let info = stored_info(1)?
+        assert info is .Some(_)
+        if info is .Some(i) { assert i.cwd == .Some(path.clone()) }
+        assert stored()?[0].cwd == .Some(path)
+    }
+}
+
+test "session_helpers_store: test_returns_chain_in_order" {
+    provide { IsolatedStore } {
+        let ids = seed_chain(1)?
+        let messages = stored_messages(uuid_of(1))?
+        assert messages.len() == 4
+        assert ids_of(messages) == ids
+        assert messages[0].kind == .User
+        assert messages[1].kind == .Assistant
+    }
+}
+
+test "session_helpers_store: test_ignores_metadata_entries" {
+    provide { IsolatedStore } {
+        let _ = seed_chain(1, 1)?
+        rename_kept(uuid_of(1), "Title")?
+        tag_kept(uuid_of(1), .Some("exp"))?
+        assert stored_messages(uuid_of(1))?.len() == 2
+    }
+}
+
+test "session_helpers_store: test_limit_offset" {
+    provide { IsolatedStore } {
+        let ids = seed_chain(1, 3)?
+        assert ids_of(stored_messages(uuid_of(1), .Some(2), 2)?) == ids.slice(2, 4)
+    }
+}
+
+test "session_helpers_store: test_unknown_session_empty" { provide { IsolatedStore } { assert stored_messages(uuid_of(1))?.is_empty() } }
+
+test "session_helpers_store: test_parallel_tool_calls_keep_every_call_and_result" {
+    provide { IsolatedStore } {
+        // All at the same time, so that only their order in the transcript counts.
+        let lines: Vec<str> = [line.replace("2026-01-01T00:00:01.001Z", "2026-01-01T00:00:01.000Z").replace("2026-01-01T00:00:01.002Z", "2026-01-01T00:00:01.000Z") for line in parallel_calls(3)]
+        for i in 0..3 { lines.push(entry_line("user", "result-$i", "call-$i", "s", "[{\"type\": \"tool_result\", \"tool_use_id\": \"toolu_$i\", \"content\": \"ok\"}]", "\"timestamp\": \"2024-01-01T00:00:00.000Z\"")) }
+        put(1, all_lines([[prompt_line()], lines, [answer_line("result-0")]]))?
+        assert ids_of(stored_messages(uuid_of(1))?) == ["prompt", "call-0", "call-1", "call-2", "result-1", "result-2", "result-0", "answer"]
+    }
+}
+
+priv fn put_agent(subpath: str, lines: Vec<str>) needs { SessionStore, std.sys.Fs } fails { SessionStore.Error } { SessionStore.append(store_key(1, .Some(subpath.clone())), objects_in(std.text.join(lines, "\n")))? }
+
+priv fn agent_talk() -> Vec<str> { [entry_line("user", "u", "", "s", "sub prompt", ""), entry_line("assistant", "a", "u", "s", "sub reply", "")] }
+
+test "session_helpers_store: test_list_and_get_subagent_messages" {
+    provide { IsolatedStore } {
+        let _ = seed_chain(1)?
+        put_agent("subagents/agent-abc123", agent_talk())?
+        assert stored_agents(uuid_of(1))? == ["abc123"]
+        let messages = stored_agent_messages(uuid_of(1), "abc123")?
+        assert messages.len() == 2
+        assert messages[0].kind == .User
+        assert messages[1].kind == .Assistant
+    }
+}
+
+test "session_helpers_store: test_nested_workflow_subpath" {
+    provide { IsolatedStore } {
+        let _ = seed_chain(1)?
+        put_agent("subagents/workflows/run-1/agent-nested", agent_talk().slice(0, 1))?
+        assert stored_agents(uuid_of(1))? == ["nested"]
+        assert stored_agent_messages(uuid_of(1), "nested")?.len() == 1
+    }
+}
+
+test "session_helpers_store: test_filters_agent_metadata_entries" {
+    provide { IsolatedStore } {
+        put_agent("subagents/agent-x", all_lines([[r#"{"type":"agent_metadata","name":"x"}"#], agent_talk().slice(0, 1)]))?
+        let messages = stored_agent_messages(uuid_of(1), "x")?
+        assert messages.len() == 1
+        assert messages[0].parent_tool_use_id.is_none()
+        assert messages[0].parent_agent_id.is_none()
+    }
+}
+
+test "session_helpers_store: test_parent_ids_recovered_from_agent_metadata_entry" {
+    provide { IsolatedStore } {
+        put_agent("subagents/agent-x", all_lines([
+            [r#"{"type":"agent_metadata","agentType":"gp","toolUseId":"toolu_old"}"#], agent_talk(), [r#"{"type":"agent_metadata","agentType":"gp","toolUseId":"toolu_new","parentAgentId":"a-parent"}"#],
+        ]))?
+        let messages = stored_agent_messages(uuid_of(1), "x")?
+        assert ids_of(messages) == ["u", "a"]
+        for m in messages {
+            assert m.parent_tool_use_id == .Some("toolu_new")
+            assert m.parent_agent_id == .Some("a-parent")
+        }
+    }
+}
+
+test "session_helpers_store: test_parent_ids_ignore_non_string_metadata" {
+    provide { IsolatedStore } {
+        put_agent("subagents/agent-x", all_lines([[r#"{"type":"agent_metadata","toolUseId":7,"parentAgentId":null}"#], agent_talk().slice(0, 1)]))?
+        let messages = stored_agent_messages(uuid_of(1), "x")?
+        assert messages.len() == 1
+        assert messages[0].parent_tool_use_id.is_none()
+        assert messages[0].parent_agent_id.is_none()
+    }
+}
+
+test "session_helpers_store: test_session_messages_parent_ids_are_none" {
+    provide { IsolatedStore } {
+        let _ = seed_chain(1, 1)?
+        let messages = stored_messages(uuid_of(1))?
+        assert messages.len() == 2
+        for m in messages { assert m.parent_tool_use_id.is_none() && m.parent_agent_id.is_none() }
+    }
+}
+
+test "session_helpers_store: test_list_subagents_dedupes_agent_id_across_subpaths" {
+    provide { IsolatedStore } {
+        for subpath in ["subagents/agent-abc", "subagents/workflows/run-1/agent-abc"] { put_agent(subpath, agent_talk().slice(0, 1))? }
+        assert stored_agents(uuid_of(1))? == ["abc"]
+    }
+}
+
+test "session_helpers_store: test_subagent_helpers_non_uuid_session_id" {
+    provide { IsolatedStore } {
+        assert stored_agents("not-a-uuid")?.is_empty()
+        assert stored_agent_messages("not-a-uuid", "x")?.is_empty()
+    }
+}
+
+test "session_helpers_store: test_list_subagents_raises_when_store_lacks_list_subkeys" {
+    provide { Isolated, MinimalStore } { assert (try stored_agents(uuid_of(1))) is .Err(.Invalid { message }) && message.contains("does not implement list_subkeys") }
+}
+
+test "session_helpers_store: test_get_subagent_messages_direct_path_without_list_subkeys" {
+    provide { Isolated, MinimalStore } {
+        put_agent("subagents/agent-direct", agent_talk().slice(0, 1))?
+        assert stored_agent_messages(uuid_of(1), "direct")?.len() == 1
+    }
+}
+
+test "session_helpers_store: test_appends_custom_title_entry" {
+    provide { IsolatedStore } {
+        let _ = seed_chain(1)?
+        rename_kept(uuid_of(1), "  New Title  ")?
+        let last = newest_entry(stored_entries(1))
+        assert text_at(last, "type") == "custom-title"
+        assert text_at(last, "customTitle") == "New Title"
+        assert text_at(last, "sessionId") == uuid_of(1)
+        assert is_uuid(text_at(last, "uuid"))
+        assert timestamp_ms(text_at(last, "timestamp")).is_some()
+    }
+}
+
+test "session_helpers_store: test_invalid_inputs_raise" {
+    provide { IsolatedStore } {
+        assert (try rename_kept("not-a-uuid", "t")) is .Err(.Invalid { .. })
+        assert (try rename_kept(uuid_of(1), "  ")) is .Err(.Invalid { .. })
+    }
+}
+
+test "session_helpers_store: test_appends_tag_entry" {
+    provide { IsolatedStore } {
+        let _ = seed_chain(1)?
+        tag_kept(uuid_of(1), .Some("experiment"))?
+        let last = newest_entry(stored_entries(1))
+        assert text_at(last, "type") == "tag"
+        assert text_at(last, "tag") == "experiment"
+        assert text_at(last, "sessionId") == uuid_of(1)
+    }
+}
+
+test "session_helpers_store: test_none_clears_tag" {
+    provide { IsolatedStore } {
+        let _ = seed_chain(1)?
+        tag_kept(uuid_of(1), .None)?
+        let last = newest_entry(stored_entries(1))
+        assert text_at(last, "type") == "tag"
+        assert dig(last, "tag") == json_str("")
+    }
+}
+
+test "session_helpers_store: test_tag_reflected_in_session_info" {
+    provide { IsolatedStore } {
+        let _ = seed_chain(1)?
+        tag_kept(uuid_of(1), .Some("exp"))?
+        let info = stored_info(1)?
+        assert info is .Some(_)
+        if info is .Some(i) { assert i.tag == .Some("exp") }
+    }
+}
+
+test "session_helpers_store: test_tag_survives_adapter_key_reordering" {
+    provide { IsolatedStore } {
+        let _ = seed_chain(1)?
+        tag_kept(uuid_of(1), .Some("exp"))?
+        provide { WatchedStore(StoreRules { sorted_members: true }) } {
+            assert json_keys(newest_entry(SessionStore.load(store_key(1))? ?? [])) == ["sessionId", "tag", "timestamp", "type", "uuid"]
+            let info = stored_info(1)?
+            assert info is .Some(_)
+            if info is .Some(i) { assert i.tag == .Some("exp") }
+        }
+    }
+}
+
+test "session_helpers_store: test_removes_session" {
+    provide { IsolatedStore } {
+        let _ = seed_chain(1)?
+        assert SessionStore.MemoryControl.size() == 1
+        delete_stored_session(uuid_of(1), .Some(STORE_DIR.clone()))?
+        assert SessionStore.MemoryControl.size() == 0
+        assert SessionStore.load(store_key(1))?.is_none()
+    }
+}
+
+test "session_helpers_store: test_noop_when_store_lacks_delete" { provide { Isolated, MinimalStore } { delete_stored_session(uuid_of(1), .Some(STORE_DIR.clone()))? } }
+
+test "session_helpers_store: test_rejects_non_uuid_session_id" {
+    provide { IsolatedStore } {
+        assert (try delete_stored_session("not-a-uuid", .Some(STORE_DIR.clone()))) is .Err(.Invalid { message }) && message.contains("not-a-uuid")
+        assert (try tag_kept("not-a-uuid", .Some("tag"))) is .Err(.Invalid { message }) && message.contains("not-a-uuid")
+        assert kept_entries("not-a-uuid").is_empty()
+        assert SessionStore.MemoryControl.size() == 0
+    }
+}
+
+test "session_helpers_store: test_round_trips_with_new_uuids" {
+    provide { IsolatedStore } {
+        let originals = seed_chain(1)?
+        let copy = fork_kept(uuid_of(1))?
+        assert copy != uuid_of(1)
+        let forked = kept_entries(copy)
+        assert forked.len() == 5
+        for i in 0..4 {
+            assert text_at(forked[i], "sessionId") == copy
+            assert !originals.contains(text_at(forked[i], "uuid"))
+            assert text_at(dig(forked[i], "forkedFrom"), "sessionId") == uuid_of(1)
+            assert text_at(forked[i], "parentUuid") == if i == 0 { "" } else { text_at(forked[i - 1], "uuid") }
+        }
+        assert text_at(forked[4], "type") == "custom-title"
+        assert is_uuid(text_at(forked[4], "uuid"))
+        assert timestamp_ms(text_at(forked[4], "timestamp")).is_some()
+    }
+}
+
+/// The title of a copy of a session that also has this entry.
+priv fn fork_title_with(line: str) -> str needs { SessionStore, SessionStore.MemoryControl, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, SessionStore.Error } {
+    let _ = seed_chain(1, 1)?
+    put(1, [line.clone()])?
+    let last = newest_entry(kept_entries(fork_kept(uuid_of(1))?))
+    if text_at(last, "type") == "custom-title" { text_at(last, "customTitle") } else { "" }
+}
+
+test "session_helpers_store: test_derives_title_from_original_custom_title" { provide { IsolatedStore } { assert fork_title_with(r#"{"type":"custom-title","customTitle":"My Title","sessionId":"s"}"#)? == "My Title (fork)" } }
+
+test "session_helpers_store: test_derives_title_from_ai_title_when_no_custom" { provide { IsolatedStore } { assert fork_title_with(r#"{"type":"ai-title","aiTitle":"Generated","sessionId":"s"}"#)? == "Generated (fork)" } }
+
+test "session_helpers_store: test_content_replacement_entry_has_uuid_and_timestamp" {
+    provide { IsolatedStore } {
+        let _ = seed_chain(1, 1)?
+        put(1, ["{\"type\":\"content-replacement\",\"sessionId\":\"${uuid_of(1)}\",\"replacements\":[{\"toolUseId\":\"t1\",\"value\":\"redacted\"}]}"])?
+        let copy = fork_kept(uuid_of(1))?
+        let found = of_type(kept_entries(copy), "content-replacement")
+        assert found.len() == 1
+        assert text_at(found[0], "sessionId") == copy
+        assert is_uuid(text_at(found[0], "uuid"))
+        assert timestamp_ms(text_at(found[0], "timestamp")).is_some()
+        assert same_json(dig(found[0], "replacements"), r#"[{"toolUseId":"t1","value":"redacted"}]"#)?
+    }
+}
+
+test "session_helpers_store: test_fork_readable_via_get_session_messages" {
+    provide { IsolatedStore } {
+        let _ = seed_chain(1)?
+        assert stored_messages(fork_kept(uuid_of(1), .None, .Some("Forked"))?)?.len() == 4
+    }
+}
+
+test "session_helpers_store: test_up_to_message_id" {
+    provide { IsolatedStore } {
+        let ids = seed_chain(1, 3)?
+        let forked = kept_entries(fork_kept(uuid_of(1), .Some(ids[1].clone()))?)
+        assert of_type(forked, "user").len() + of_type(forked, "assistant").len() == 2
+    }
+}
+
+test "session_helpers_store: test_not_found_raises" { provide { IsolatedStore } { assert is_missing(try fork_kept(uuid_of(1))) } }
+
+test "session_helpers_store: test_rejects_non_uuid_session_id_and_up_to" {
+    provide { IsolatedStore } {
+        assert (try fork_kept("not-a-uuid")) is .Err(.Invalid { message }) && message.starts_with("Invalid session_id")
+        let _ = seed_chain(1)?
+        assert (try fork_kept(uuid_of(1), .Some("not-a-uuid"))) is .Err(.Invalid { message }) && message.starts_with("Invalid up_to_message_id")
+    }
+}
+
+test "session_helpers_store: test_fork_preserves_chain_and_stamps_synthetic_entries" {
+    provide { IsolatedStore } {
+        let ids = seed_chain(1, 2)?
+        put(1, ["{\"type\":\"content-replacement\",\"sessionId\":\"${uuid_of(1)}\",\"replacements\":[{\"toolUseId\":\"tu_1\",\"newContent\":\"x\"}]}"])?
+        let copy = fork_kept(uuid_of(1), .Some(ids[1].clone()), .Some("My Fork"))?
+        assert copy != uuid_of(1)
+        let forked = kept_entries(copy)
+        assert forked.len() == 4
+        assert text_at(forked[0], "uuid") != ids[0]
+        assert dig(forked[0], "parentUuid") is .Null
+        assert text_at(forked[1], "parentUuid") == text_at(forked[0], "uuid")
+        assert text_at(forked[0], "sessionId") == copy
+        assert text_at(dig(forked[0], "forkedFrom"), "messageUuid") == ids[0]
+        assert text_at(forked[2], "type") == "content-replacement"
+        assert text_at(forked[3], "type") == "custom-title"
+        assert text_at(forked[3], "customTitle") == "My Fork"
+        for i in 2..4 {
+            assert text_at(forked[i], "sessionId") == copy
+            assert is_uuid(text_at(forked[i], "uuid"))
+            assert timestamp_ms(text_at(forked[i], "timestamp")).is_some()
+        }
+    }
+}

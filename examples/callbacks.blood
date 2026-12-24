@@ -1,0 +1,62 @@
+/// A session that asks this program: for a tool it runs, for permission, and before each Bash
+/// command. Starts Claude Code, so it needs a login and costs money.
+///
+/// `blood run examples.callbacks.main`
+namespace examples.callbacks
+
+layer Assistant: claude_agents.Callbacks {
+    fn call_tool(_server: str, _tool: str, arguments: std.json.Value) -> claude_agents.ToolOutput fails { claude_agents.CallbackError } {
+        let a = number(arguments, "a")?
+        let b = number(arguments, "b")?
+        claude_agents.ToolOutput.text("${a + b}")
+    }
+    fn can_use_tool(tool: str, _input: std.json.Value, _context: claude_agents.ToolPermissionContext) -> claude_agents.PermissionResult fails { claude_agents.CallbackError } {
+        if tool == "WebFetch" { claude_agents.PermissionResult.deny("This program works offline.") } else { claude_agents.PermissionResult.allow() }
+    }
+    fn hook(_name: str, input: claude_agents.HookInput, _tool_use_id: Option<str>) -> claude_agents.HookOutput fails { claude_agents.CallbackError } {
+        if input.event is .PreToolUse { tool_input, .. } && tool_input.encode().contains("rm -rf") {
+            return claude_agents.HookOutput { decision: .Some("block"), reason: .Some("Deleting folders is not allowed.") }
+        }
+        claude_agents.HookOutput {}
+    }
+}
+
+fn number(arguments: std.json.Value, name: str) -> f64 fails { claude_agents.CallbackError } {
+    if arguments.get_view(name) is .Some(value) && value.as_f64() is .Some(n) { return n }
+    fail claude_agents.CallbackError { message: "$name must be a number" }
+}
+
+fn options() -> claude_agents.Options {
+    let add = claude_agents.SdkMcpTool {
+        name: "add"
+        description: "Adds two numbers"
+        input_schema: claude_agents.input_schema([("a", .Number), ("b", .Number)])
+    }
+    let servers: Map<str, claude_agents.McpServerConfig> = Map.new()
+    servers.insert("calc", .Sdk(claude_agents.SdkMcpServer { name: "calc", tools: [add] }))
+    let hooks: Map<str, Vec<claude_agents.HookMatcher>> = Map.new()
+    hooks.insert("PreToolUse", [claude_agents.HookMatcher { matcher: .Some("Bash"), hooks: ["no deleting"] }])
+    claude_agents.Options { mcp_servers: .Named(servers), allowed_tools: ["mcp__calc__add"], can_use_tool: true, hooks }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Assistant, claude_agents.Local } {
+        try {
+            claude_agents.with_client(options()) { mut client =>
+                for prompt in ["What is 1234.5 + 5678.25? Use the calculator.", "Now add 1 to that."] {
+                    client.query(prompt)?
+                    let response = client.receive_response()
+                    while response.next(mut client)? is .Some(message) {
+                        if message is .Assistant(answer) { std.sys.Stdio.write_out("${answer.text()}\n") ?? () }
+                    }
+                }
+            }?
+            0
+        } catch {
+            error => {
+                std.sys.Stdio.eprintln(error.text())
+                1
+            }
+        }
+    }
+}

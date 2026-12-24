@@ -1,0 +1,386 @@
+namespace claude_agents
+
+/// How the SDK talks to the CLI. `Transport.Subprocess` starts Claude Code; another layer can reach
+/// one elsewhere, or stand in for it in a test.
+///
+/// It has to be `shareable`, because callers use it inside `with_client`, which runs tasks. So a layer
+/// can't need `std.sys.Env`, and `connect` gets the environment instead.
+pub shareable service Transport default Transport.Subprocess {
+    /// Starts the CLI, or connects to one.
+    fn connect(options: Options, environment: Map<str, str>) -> Link fails { Error };
+    /// Sends one JSON message, without its newline.
+    fn send(mut link: Link, line: str) fails { Error };
+    /// The next message, waiting at most `wait_ns`. It must not block longer than that, because the
+    /// client does other work between messages.
+    fn receive(mut link: Link, wait_ns: u64) -> Received fails { Error };
+    /// Tells the CLI that no more input comes.
+    fn end_input(mut link: Link);
+    fn close(move link: Link);
+}
+
+pub enum Received {
+    Message(std.json.Value)
+    /// Nothing came in time.
+    Quiet
+    /// The CLI is done, and nothing more will come.
+    Ended
+}
+
+/// An open connection. A transport of your own keeps its state in its layer, and tells connections
+/// apart by `id`.
+pub linear struct Link {
+    pub id: u64
+    priv process: Vec<CliProcess>
+    /// The CLI's configuration folder, when the SDK made one to resume a session from the store.
+    priv config_dir: Option<str>
+}
+
+pub fn Link.new(id: u64) -> Link { Link { id, process: Vec.new_linear<CliProcess>(), config_dir: .None } }
+
+/// Closes a link from `Link.new`.
+pub fn Link.close(move link: Link) needs { std.sys.Process } {
+    let Link { process, .. } = move link
+    for p in move process {
+        let CliProcess { child, .. } = move p
+        std.sys.IoChild.abort(move child)
+    }
+}
+
+priv linear struct CliProcess {
+    child: std.sys.IoChild
+    cli: str
+    out: LineFramer
+    err: LineFramer
+    /// The longest message allowed, in bytes.
+    limit: u64
+    reports_stderr: bool
+    verbatim_prompts: bool
+    version_checked: bool
+    input_open: bool
+    output_open: bool
+    done: bool
+}
+
+/// Longest message when `Options.max_buffer_size` is left out.
+priv const DEFAULT_MAX_BUFFER: u64 = 1_048_576
+/// How long the CLI may take to finish by itself once its input is closed: it saves the session then.
+priv const EXIT_GRACE_NS: u64 = 5_000_000_000
+/// How often standard error is looked at while waiting for a message.
+priv const STDERR_POLL_NS: u64 = 50_000_000
+
+/// Runs Claude Code as a child process and speaks newline-delimited JSON with it.
+///
+/// Reading, writing and draining standard error happen on one thread without deadlock: a write
+/// that finds the pipe full reads what the CLI has written, and a read drains standard error.
+///
+/// To resume a session from the `SessionStore` it writes the session to a temporary folder first, and
+/// removes that when the CLI has ended.
+pub layer Transport.Subprocess: Transport needs { SessionStore, SavedLogin, Callbacks, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+    fn connect(options: Options, environment: Map<str, str>) -> Link fails { Error } {
+        let .Some(resumed) = write_resumed_session(options, environment)? else { return start_cli(options, environment)? }
+        let link = start_cli(ResumedSession.options_for(resumed, options, environment), environment) catch {
+            e => {
+                remove_config_dir(resumed.config_dir)
+                fail e
+            },
+        }
+        link.config_dir = .Some(resumed.config_dir.clone())
+        link
+    }
+    fn send(mut link: Link, line: str) fails { Error } {
+        if link.process.is_empty() { fail not_ready() }
+        write_line(mut link.process[0], line)?
+    }
+    fn receive(mut link: Link, wait_ns: u64) -> Received fails { Error } {
+        if link.process.is_empty() { fail .Connection { message: "Not connected" } }
+        receive_from(mut link.process[0], wait_ns)?
+    }
+    fn end_input(mut link: Link) {
+        if !link.process.is_empty() { close_input(mut link.process[0]) }
+    }
+    fn close(move link: Link) {
+        let Link { process, config_dir, .. } = move link
+        for p in move process { stop_cli(move p, EXIT_GRACE_NS) }
+        if config_dir is .Some(folder) { remove_config_dir(folder) }
+    }
+}
+
+priv fn not_ready() -> Error { .Connection { message: "ProcessTransport is not ready for writing" } }
+
+priv fn start_cli(options: Options, environment: Map<str, str>) -> Link needs { std.sys.Process, std.sys.Fs } fails { Error } {
+    let flavor = std.path.host_flavor()
+    let cli = if options.cli_path is .Some(path) { path.clone() } else { find_cli_in(environment, flavor)? }
+    refuse_batch_cli(cli, flavor)?
+    let args = build_command(options, cli, environment, flavor)?
+    let command = std.sys.command(cli)
+    for i in 1..args.len() { std.sys.arg(mut command, args[i]) }
+    let cwd = options.cwd ?? ""
+    if !cwd.is_empty() {
+        if !(std.sys.Fs.exists(cwd) ?? false) { fail .Connection { message: "Working directory does not exist: $cwd" } }
+        command.cwd = cwd.clone()
+    }
+    let passed = cli_environment(options, environment)
+    command.env = .Some(["$key=${passed.lookup(key) ?? ""}" for key in passed.keys_view()])
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: if options.stderr { .Capture } else { .Inherit },
+        own_group: false,
+        reset_sigpipe: true,
+    }) catch {
+        std.sys.IoError { kind, .. } => (fail if kind is .NotFound { Error.cli_not_found("Claude Code not found at", .Some(cli)) } else {
+            Error.Connection { message: "Failed to start Claude Code: ${std.text.show(kind)}" }
+        }),
+    }
+    let link = Link.new(0)
+    link.process.push_linear(CliProcess {
+        child,
+        cli,
+        out: LineFramer.new(),
+        err: LineFramer.new(),
+        limit: options.max_buffer_size ?? DEFAULT_MAX_BUFFER,
+        reports_stderr: options.stderr,
+        verbatim_prompts: options.verbatim_prompts,
+        version_checked: !(environment.lookup("CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK") ?? "").is_empty(),
+        input_open: true,
+        output_open: true,
+        done: false,
+    })
+    link
+}
+
+priv fn write_line(mut p: CliProcess, line: str) fails { Error } {
+    if !p.input_open { fail not_ready() }
+    let exited = try p.child.try_wait()
+    if exited is .Ok(.Some(exit)) {
+        fail .Connection { message: "Cannot write to terminated process (exit code: ${exit_number(exit)})" }
+    }
+    let bytes = std.bytes.Bytes.with_capacity(line.len() + 1)
+    bytes.push_str(line)
+    bytes.push_byte('\n')
+    p.child.write_all(bytes) catch {
+        e => {
+            p.input_open = false
+            (fail .Connection { message: "Failed to write to process stdin: ${std.text.show(e.kind)}" })
+        },
+    }
+}
+
+priv fn close_input(mut p: CliProcess) needs { std.sys.Process } {
+    if !p.input_open { return }
+    p.input_open = false
+    p.child.close_stdin()
+}
+
+priv fn exit_number(exit: std.sys.Exit) -> i64 {
+    match exit {
+        .Code { code } => code.to_i64(),
+        .Signal { number } => 0 - number.to_i64(),
+        .Unknown => -1,
+    }
+}
+
+priv fn receive_from(mut p: CliProcess, wait_ns: u64) -> Received needs { std.sys.Clock, std.Log, Callbacks } fails { Error } {
+    let deadline = std.sys.Clock.now().saturating_add(wait_ns)
+    loop {
+        if next_message(mut p)? is .Some(message) { return .Message(message) }
+        if p.done { return .Ended }
+        let now = std.sys.Clock.now()
+        let left = if deadline > now { deadline - now } else { 0 }
+        if !p.output_open { return finish(mut p, left)? }
+        let slice = if p.reports_stderr && left > STDERR_POLL_NS { STDERR_POLL_NS } else { left }
+        let read = try p.child.read_stdout_within(mut p.out.pending, slice)
+        match read {
+            .Ok(0) => { p.output_open = false },
+            .Ok(_) => {},
+            .Err(e) => if !(e.kind is .TimedOut) { p.output_open = false },
+        }
+        forward_stderr(mut p)
+        if read is .Err(_) && p.output_open && slice == left { return .Quiet }
+    }
+}
+
+/// The next message among the lines that have arrived. Blank lines and lines that aren't JSON, such
+/// as `[SandboxDebug] ...`, carry none.
+priv fn next_message(mut p: CliProcess) -> Option<std.json.Value> needs { std.Log } fails { Error } {
+    while p.out.next_line() is .Some(line) {
+        check_length(line.len(), p.limit)?
+        if parse_output_line(line)? is .Some(message) {
+            if !p.version_checked && json_str_field(message, "type") == .Some("system") && json_str_field(message, "subtype") == .Some("init") {
+                p.version_checked = true
+                check_cli_version(message, p.cli, p.verbatim_prompts)
+            }
+            return .Some(message)
+        }
+    }
+    check_length(p.out.waiting(), p.limit)?
+    .None
+}
+
+priv fn check_length(length: u64, limit: u64) fails { Error } {
+    if length > limit {
+        fail .JsonDecode { line: "JSON message exceeded maximum buffer size of $limit bytes", reason: "Buffer size $length exceeds limit $limit" }
+    }
+}
+
+/// One line of the CLI's output. A line that starts like JSON but doesn't parse is broken for good,
+/// since lines come whole, so it fails instead of losing a message quietly.
+priv fn parse_output_line(line: std.bytes.Bytes) -> Option<std.json.Value> needs { std.Log } fails { Error } {
+    let text = std.text.from_utf8_lossy(line).trim()
+    if text.is_empty() { return .None }
+    if !text.starts_with("{") {
+        std.Log.debug("Skipping non-JSON line from CLI stdout: ${first_chars(text, 200)}")
+        return .None
+    }
+    if (try line.to_str()).is_err() { fail .JsonDecode { line: text, reason: "the line is not UTF-8" } }
+    let parsed = try std.json.Value.parse(text)
+    match parsed {
+        .Ok(v) => .Some(v.clone()),
+        .Err(bad) => fail .JsonDecode { line: text, reason: "expected ${bad.expected} at byte ${bad.at}" },
+    }
+}
+
+/// The end of the output: a last line without its newline still counts if it is whole, and is
+/// dropped if it was cut off. Then the exit status decides.
+priv fn finish(mut p: CliProcess, wait_ns: u64) -> Received needs { std.Log, Callbacks } fails { Error } {
+    if p.out.waiting() > 0 {
+        let tail = p.out.take_rest()
+        let last = try parse_output_line(tail)
+        match last {
+            .Ok(.Some(message)) => return .Message(message.clone()),
+            .Ok(.None) => {},
+            .Err(_) => std.Log.debug("Dropping truncated JSON at end of CLI stdout: ${first_chars(std.text.from_utf8_lossy(tail), 200)}"),
+        }
+    }
+    let waited = try p.child.wait_within(wait_ns)
+    forward_stderr(mut p)
+    let code: i64 = match waited {
+        .Ok(.None) => return .Quiet,
+        .Ok(.Some(exit)) => exit_number(exit),
+        .Err(_) => -1,
+    }
+    p.done = true
+    p.input_open = false
+    if code == 0 { return .Ended }
+    fail .Process(ProcessFailure {
+        message: "Command failed with exit code $code",
+        exit_code: .Some(code),
+        stderr: .Some("Check stderr output for details"),
+    })
+}
+
+/// Hands what the CLI wrote to standard error to `Callbacks.stderr`, line by line.
+priv fn forward_stderr(mut p: CliProcess) needs { Callbacks } {
+    if !p.reports_stderr { return }
+    loop {
+        let read = try p.child.read_stderr_within(mut p.err.pending, 0)
+        while p.err.next_line() is .Some(line) { report_stderr(line) }
+        // A producer that never ends its line can't grow the buffer without bound.
+        if p.err.waiting() > p.limit { report_stderr(p.err.take_rest()) }
+        match read {
+            .Ok(0) => return,
+            .Ok(_) => {},
+            .Err(_) => return,
+        }
+    }
+}
+
+priv fn report_stderr(line: std.bytes.Bytes) needs { Callbacks } {
+    let text = std.text.trim_end(std.text.from_utf8_lossy(line))
+    if !text.is_empty() { Callbacks.stderr(text) }
+}
+
+/// Lets the CLI finish, then asks it to stop, then makes it.
+priv fn stop_cli(move p: CliProcess, grace_ns: u64) needs { std.sys.Process, std.sys.Clock, std.Log, Callbacks } {
+    close_input(mut p)
+    let exited = wait_for_exit(mut p, grace_ns)
+    let stopped = exited
+    if !exited {
+        warn_stopping(p.child.pid(), grace_ns)
+        let _ = try std.sys.Process.kill(p.child.pid().to_u64(), 15)
+        stopped = wait_for_exit(mut p, grace_ns)
+    }
+    forward_stderr(mut p)
+    if p.reports_stderr && p.err.waiting() > 0 { report_stderr(p.err.take_rest()) }
+    let CliProcess { child, .. } = move p
+    if !stopped {
+        std.sys.IoChild.abort(move child)
+        return
+    }
+    // Not `close`, which would wait for a background process that still holds the pipes.
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => {},
+        .Err(e) => {
+            let std.sys.IoDetachError { child, .. } = move e
+            std.sys.IoChild.abort(move child)
+        },
+    }
+}
+
+/// Waits for the exit even when this task is being cancelled, when `wait_within` returns at once.
+priv fn wait_for_exit(mut p: CliProcess, grace_ns: u64) -> bool needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now().saturating_add(grace_ns)
+    loop {
+        let now = std.sys.Clock.now()
+        let left = if deadline > now { deadline - now } else { 0 }
+        let waited = try p.child.wait_within(left)
+        match waited {
+            .Ok(.Some(_)) => return true,
+            .Ok(.None) => {},
+            .Err(_) => return false,
+        }
+        if std.sys.Clock.now() >= deadline { return false }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+priv fn warn_stopping(pid: u32, grace_ns: u64) needs { std.Log } {
+    std.Log.warn("Claude Code (pid $pid) was still running ${grace_ns / 1_000_000_000} seconds after its input was closed, so the SDK stopped it. Any unfinished work was lost, such as a reply in progress, a sub-agent or a background shell command. To let background sub-agents finish, read query() to the end, or set Options.wait_for_background_agents and read Client.receive_response() to the end before leaving with_client.")
+}
+
+/// Puts lines back together from the pieces a pipe delivers. A piece can end anywhere, even inside a
+/// character, so only whole lines are decoded.
+priv struct LineFramer {
+    /// Bytes that have arrived; those before `start` are used up.
+    pending: std.bytes.Bytes
+    start: u64
+    /// Bytes before this hold no newline.
+    scanned: u64
+}
+
+pub fn LineFramer.new() -> LineFramer { LineFramer { pending: std.bytes.Bytes.new(), start: 0, scanned: 0 } }
+
+pub fn LineFramer.waiting(f: LineFramer) -> u64 { f.pending.len() - f.start }
+
+pub fn LineFramer.next_line(mut f: LineFramer) -> Option<std.bytes.Bytes> {
+    let bytes = f.pending.view_of()
+    let end = f.scanned
+    while end < bytes.len && bytes[end] != '\n' { end += 1 }
+    if end == bytes.len {
+        f.scanned = end
+        f.compact()
+        return .None
+    }
+    let line = std.bytes.Bytes.with_capacity(end - f.start)
+    line.push_bytes(bytes[f.start..end])
+    f.start = end + 1
+    f.scanned = end + 1
+    .Some(line)
+}
+
+pub fn LineFramer.take_rest(mut f: LineFramer) -> std.bytes.Bytes {
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(f.pending.view_of()[f.start..f.pending.len()])
+    f.pending.clear()
+    f.start = 0
+    f.scanned = 0
+    rest
+}
+
+/// Drops the used bytes once a whole batch of lines is read.
+pub fn LineFramer.compact(mut f: LineFramer) {
+    if f.start == 0 { return }
+    let rest = f.take_rest()
+    f.pending = move rest
+    f.scanned = f.pending.len()
+}

@@ -1,0 +1,124 @@
+namespace claude_agents
+
+/// The Python SDK version this port follows. The CLI is told it runs under that version.
+pub const UPSTREAM_VERSION: str = "0.2.205"
+
+priv const MINIMUM_CLI: str = "2.0.0"
+priv const VERBATIM_PROMPTS_CLI: str = "2.1.248"
+
+/// The Claude Code executable: the first on `PATH`, or else in the usual install locations.
+pub fn find_cli() -> str needs { std.sys.Env, std.sys.Fs } fails { Error } { find_cli_in(current_environment(), std.path.host_flavor())? }
+
+/// This program's environment. A session reads it once, when it starts.
+priv fn current_environment() -> Map<str, str> needs { std.sys.Env } {
+    let out: Map<str, str> = Map.new()
+    for (key, value) in std.sys.Env.vars() { out.insert(key.clone(), value.clone()) }
+    out
+}
+
+priv fn find_cli_in(environment: Map<str, str>, flavor: std.path.PathFlavor) -> str needs { std.sys.Fs } fails { Error } {
+    let windows = flavor is .Windows
+    // On Windows only a native claude.exe in an absolute directory: npm's claude.cmd is refused, and
+    // a relative entry would search the working directory.
+    let name = if windows { "claude.exe" } else { "claude" }
+    for dir in std.path.split_paths_in(std.path.host_flavor(), environment.lookup("PATH") ?? "") {
+        if windows && !std.path.is_abs_in(std.path.host_flavor(), dir) { continue }
+        let candidate = std.path.join(if dir.is_empty() { "." } else { dir }, name)
+        if is_program(candidate) { return candidate }
+    }
+    let home = environment.lookup(if windows { "USERPROFILE" } else { "HOME" }) ?? ""
+    let places: Vec<str> = if windows { [".local/bin/claude.exe"] } else {
+        [".npm-global/bin/claude", "/usr/local/bin/claude", ".local/bin/claude", "node_modules/.bin/claude", ".yarn/bin/claude", ".claude/local/claude"]
+    }
+    for place in places {
+        if !place.starts_with("/") && home.is_empty() { continue }
+        let candidate = if place.starts_with("/") { place.clone() } else { std.path.join(home, place) }
+        if is_file(candidate) { return candidate }
+    }
+    if windows {
+        fail Error.cli_not_found("Claude Code not found. Install the native claude.exe with (PowerShell):\n  irm https://claude.ai/install.ps1 | iex\n\nOr set Options.cli_path to a claude.exe.\n\n(npm install -g @anthropic-ai/claude-code produces a claude.cmd shim, which this SDK refuses to run on Windows.)")
+    }
+    fail Error.cli_not_found("Claude Code not found. Install with:\n  npm install -g @anthropic-ai/claude-code\n\nIf already installed locally, try:\n  export PATH=\"$$HOME/node_modules/.bin:$$PATH\"\n\nOr set Options.cli_path to the executable.")
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let found = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    if found is .Ok(st) { st.kind is .File } else { false }
+}
+
+priv fn is_program(path: str) -> bool needs { std.sys.Fs } {
+    let found = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    if found is .Ok(st) { st.kind is .File && (std.path.host_flavor() is .Windows || (st.mode & 0o111) != 0) } else { false }
+}
+
+/// Refuses a `.bat` or `.cmd` as the CLI on Windows. Windows runs those through cmd.exe, which reads
+/// the arguments again and can run commands hidden in them, and nothing escapes that reliably.
+priv fn refuse_batch_cli(path: str, flavor: std.path.PathFlavor) fails { Error } {
+    if !(flavor is .Windows) || !names_batch_script(path) { return }
+    fail .Connection {
+        message: "Refusing to execute batch script '$path': Windows runs .bat/.cmd files via cmd.exe, which can execute commands injected through CLI arguments, and no reliable escaping for cmd.exe exists. Use a native claude executable instead: install Claude Code natively (irm https://claude.ai/install.ps1 | iex), or point Options.cli_path at a claude.exe.",
+    }
+}
+
+/// Whether any part of `path` could name a batch script. Windows trims dots and spaces, folds `..`
+/// and opens the file before a `:stream`, so every part counts rather than only the last.
+priv fn names_batch_script(path: str) -> bool {
+    for component in path.replace("\\", "/").split("/") {
+        for segment in component.split(":") {
+            let end = segment.len()
+            while end > 0 && (segment.byte(end - 1) == '.' || segment.byte(end - 1) == ' ') { end -= 1 }
+            let name = lowered(segment[0..end])
+            if name.ends_with(".bat") || name.ends_with(".cmd") { return true }
+        }
+    }
+    false
+}
+
+/// Refuses characters cmd.exe acts on in values that often come from outside, such as a session
+/// title. They are harmless to a native executable, and this keeps them so.
+priv fn refuse_cmd_metacharacters(option: str, value: str, flavor: std.path.PathFlavor) fails { Error } {
+    if !(flavor is .Windows) { return }
+    for c in value.chars() {
+        match c {
+            '&' | '|' | '<' | '>' | '^' | '%' | '!' | '"' | '\r' | '\n' => fail .Invalid {
+                message: "$option value '$value' contains characters that are unsafe to pass on a Windows command line",
+            },
+            _ => {},
+        }
+    }
+}
+
+/// `2.1.248` at the start of `text`, as numbers.
+priv fn version_numbers(text: str) -> Option<[u64; 3]> {
+    let parts = text.split(".")
+    if parts.len() < 3 { return .None }
+    let out: [u64; 3] = [0, 0, 0]
+    for i in 0..3 {
+        let digits: u64 = 0
+        while digits < parts[i].len() && parts[i].byte(digits) >= '0' && parts[i].byte(digits) <= '9' { digits += 1 }
+        if digits == 0 || digits > 9 || (i < 2 && digits != parts[i].len()) { return .None }
+        out[i] = std.num.parse_u64(parts[i][0..digits]) ?? 0
+    }
+    .Some(out)
+}
+
+priv fn version_below(version: [u64; 3], minimum: [u64; 3]) -> bool {
+    for i in 0..3 {
+        if version[i] != minimum[i] { return version[i] < minimum[i] }
+    }
+    false
+}
+
+/// Warns when the CLI's first `init` message shows it is too old. The version comes from the running
+/// CLI, so the executable is started only once.
+priv fn check_cli_version(init: std.json.Value, cli: str, verbatim_prompts: bool) needs { std.Log } {
+    let reported = json_str_field(init, "claude_code_version")
+    let version = version_numbers(reported ?? "")
+    if version.is_none() {
+        std.Log.warn("Claude Code at $cli is too old to report its version, and may be unsupported in the Agent SDK. Minimum required version is $MINIMUM_CLI. Some features may not work correctly.")
+    }
+    if !verbatim_prompts { return }
+    let minimum = version_numbers(VERBATIM_PROMPTS_CLI) ?? [0, 0, 0]
+    if version is .Some(v) && !version_below(v, minimum) { return }
+    std.Log.warn("verbatim_prompts is enabled, but Claude Code version ${reported ?? "unknown"} at $cli ignores it: prompts will still have @path mentions expanded and slash commands dispatched. Claude Code $VERBATIM_PROMPTS_CLI or later is required.")
+}

@@ -1,0 +1,299 @@
+namespace claude_agents
+
+/// One step of a scripted CLI.
+@derive(Eq)
+priv enum Step {
+    /// The CLI sends this message.
+    Say(str)
+    /// The CLI goes on only once it was sent something new that contains this text.
+    Await(str)
+    /// The CLI breaks.
+    Break(Error)
+    /// The CLI ends, with its input still open.
+    Exit
+    /// Nothing comes for this many milliseconds.
+    Pause(u64)
+    /// Nothing more comes until the client closes the input.
+    AwaitEnd
+    /// The CLI goes on once a callback has made this note.
+    AwaitNote(str)
+    /// Makes a note that a callback waits for.
+    Note(str)
+}
+
+priv struct Script {
+    steps: Vec<Step>
+    at: u64
+    /// When the pause under way ends.
+    quiet_until: Option<u64>
+    sent: Vec<str>
+    unread: u64
+    input_open: bool
+    /// The step the script was at when the input closed.
+    closed_at: Option<u64>
+    closed: bool
+    options: Option<Options>
+}
+
+/// A CLI that follows a script. It answers `initialize` with `info`, or not at all without one, and
+/// ends once its input is closed and the script is over. Waiting moves the clock, so a test never
+/// really waits.
+priv layer ScriptedCli(move steps: Vec<Step>, move info: str): Transport, ScriptControl needs { std.sys.Clock, std.sys.Process, Notes } {
+    let script: std.sync.Shared<std.sync.Mutex<Script>> = open_script(move steps, move info)
+    fn connect(options: Options, _environment: Map<str, str>) -> Link fails { Error } {
+        std.sync.Shared.with_mutex(script, { mut s => s.options = .Some(options.clone()) })
+        Link.new(1)
+    }
+    fn send(mut _link: Link, line: str) fails { Error } { std.sync.Shared.with_mutex(script, { mut s => s.sent.push(line.clone()) }) }
+    fn receive(mut _link: Link, wait_ns: u64) -> Received fails { Error } {
+        let now = std.sys.Clock.now()
+        let notes = Notes.notes()
+        let turn = std.sync.Shared.with_mutex(script, { mut s => s.play(now, notes) })
+        match turn {
+            .Message(v) => .Message(v.clone()),
+            .Over => .Ended,
+            .Noted(text) => {
+                Notes.note(text)
+                .Quiet
+            },
+            .Broken(e) => fail e.clone(),
+            .Nothing(until) => {
+                let wait = if until > now { std.num.min(until - now, wait_ns) } else { wait_ns }
+                std.sys.Clock.sleep(std.time.nanos(wait))
+                .Quiet
+            },
+        }
+    }
+    fn end_input(mut _link: Link) {
+        std.sync.Shared.with_mutex(script, { mut s => {
+            if s.input_open { s.closed_at = .Some(s.at) }
+            s.input_open = false
+        } })
+    }
+    fn close(move link: Link) {
+        std.sync.Shared.with_mutex(script, { mut s => s.closed = true })
+        Link.close(move link)
+    }
+    fn sent() -> Vec<std.json.Value> { std.sync.Shared.with_mutex(script, { mut s => [std.json.Value.parse(line) ?? .Null for line in s.sent] }) }
+    fn closed_at() -> Option<u64> { std.sync.Shared.with_mutex(script, { mut s => s.closed_at }) }
+    fn is_closed() -> bool { std.sync.Shared.with_mutex(script, { mut s => s.closed }) }
+    fn options() -> Options { std.sync.Shared.with_mutex(script, { mut s => s.options.clone() ?? Options {} }) }
+}
+
+priv shareable service ScriptControl {
+    fn sent() -> Vec<std.json.Value>;
+    fn closed_at() -> Option<u64>;
+    fn is_closed() -> bool;
+    fn options() -> Options;
+}
+
+priv fn open_script(move steps: Vec<Step>, move info: str) -> std.sync.Shared<std.sync.Mutex<Script>> {
+    let all: Vec<Step> = [.Await("\"subtype\":\"initialize\"")]
+    if !info.is_empty() { all.push(.Say(info)) }
+    for step in steps { all.push(step.clone()) }
+    std.sync.Shared.new_mutex(Script { steps: all, at: 0, quiet_until: .None, sent: [], unread: 0, input_open: true, closed_at: .None, closed: false, options: .None })
+}
+
+priv enum Turn { Message(std.json.Value), Over, Broken(Error), Noted(str), Nothing(u64) }
+
+/// The next thing the CLI does at `now`. `Nothing` carries when to look again, or 0 for whenever.
+priv fn Script.play(mut s: Script, now: u64, notes: Vec<str>) -> Turn {
+    while s.at < s.steps.len() {
+        let step = s.steps[s.at].clone()
+        match step {
+            .Say(text) => {
+                s.at += 1
+                return .Message(std.json.Value.parse(s.fill_in(text)) ?? .Null)
+            },
+            .Await(text) => {
+                let seen = false
+                while !seen && s.unread < s.sent.len() {
+                    seen = s.sent[s.unread].contains(text)
+                    s.unread += 1
+                }
+                if !seen { return .Nothing(0) }
+                s.at += 1
+            },
+            .Break(e) => {
+                s.at += 1
+                s.input_open = false
+                return .Broken(e)
+            },
+            .Exit => {
+                s.at += 1
+                s.input_open = false
+                return .Over
+            },
+            .Pause(ms) => {
+                let until = s.quiet_until ?? now + ms * 1_000_000
+                if now < until {
+                    s.quiet_until = .Some(until)
+                    return .Nothing(until)
+                }
+                s.quiet_until = .None
+                s.at += 1
+            },
+            .AwaitEnd => {
+                if s.input_open { return .Nothing(0) }
+                s.at += 1
+            },
+            .Note(text) => {
+                s.at += 1
+                return .Noted(text)
+            },
+            .AwaitNote(text) => {
+                if !notes.contains(text) { return .Nothing(0) }
+                s.at += 1
+            },
+        }
+    }
+    if s.input_open { .Nothing(0) } else { .Over }
+}
+
+/// `$ID` in a message is the id of the latest request the client made, and `$PROMPT0` that of its
+/// first prompt.
+priv fn Script.fill_in(s: Script, text: str) -> str {
+    let id = ""
+    let out = text.clone()
+    let prompts: u64 = 0
+    for line in s.sent {
+        let v = std.json.Value.parse(line) ?? .Null
+        match json_str_field(v, "type") ?? "" {
+            "control_request" => { id = json_str_field(v, "request_id") ?? "" },
+            "user" => {
+                out = out.replace("$$PROMPT$prompts", json_str_field(v, "uuid") ?? "")
+                prompts += 1
+            },
+            _ => {},
+        }
+    }
+    out.replace("$$ID", id)
+}
+
+/// What tests and the callbacks they provide tell each other.
+priv shareable service Notes {
+    fn note(text: str);
+    fn notes() -> Vec<str>;
+}
+
+priv layer KeptNotes: Notes {
+    let kept: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+    fn note(text: str) { std.sync.Shared.with_mutex(kept, { mut k => k.push(text.clone()) }) }
+    fn notes() -> Vec<str> { std.sync.Shared.with_mutex(kept, { mut k => k.clone() }) }
+}
+
+/// Callbacks that note each call. Hooks and tools whose name starts with `slow` take ten seconds,
+/// unless they are cancelled first.
+priv layer NotingCallbacks: Callbacks needs { Notes, std.tasks.Tasks } {
+    fn can_use_tool(tool: str, _input: std.json.Value, _context: ToolPermissionContext) -> PermissionResult fails { CallbackError } {
+        Notes.note("permission $tool")
+        .Allow {}
+    }
+    fn hook(name: str, _input: HookInput, _tool_use_id: Option<str>) -> HookOutput fails { CallbackError } {
+        Notes.note("hook $name")
+        if name.starts_with("slow") { take_long(name) }
+        HookOutput {}
+    }
+    fn call_tool(_server: str, tool: str, arguments: std.json.Value) -> ToolOutput fails { CallbackError } {
+        Notes.note("tool $tool")
+        if tool.starts_with("slow") { take_long(tool) }
+        ToolOutput.text("Hi ${json_str_field(arguments, "name") ?? "nobody"}")
+    }
+}
+
+priv fn take_long(name: str) needs { Notes, std.tasks.Tasks } {
+    let slept = try std.tasks.sleep(std.time.seconds(10))
+    Notes.note(if slept.is_err() { "$name cancelled" } else { "$name finished" })
+}
+
+/// The CLI's answer to the latest request.
+priv fn answered(data: str = "{}") -> Step { .Say(answer_text(data)) }
+
+priv fn answer_text(data: str) -> str {
+    let line = r#"{"type":"control_response","response":{"subtype":"success","request_id":"$ID","response":DATA}}"#
+    line.replace("DATA", data)
+}
+
+priv const RESULT: str = r#"{"type":"result","subtype":"success","duration_ms":100,"duration_api_ms":80,"is_error":false,"num_turns":1,"session_id":"test","total_cost_usd":0.001}"#
+priv const ASSISTANT: str = r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Hi"}],"model":"claude-opus-4-1-20250805"}}"#
+
+/// The CLI says this.
+priv fn says(text: str) -> Step { .Say(ASSISTANT.replace("\"Hi\"", json_str(text).encode())) }
+
+/// What came of one `query` against a scripted CLI.
+priv struct Played {
+    messages: Vec<Message>
+    failure: Option<Error>
+    /// Everything the CLI was sent.
+    sent: Vec<std.json.Value>
+    /// How many steps the CLI had played when its input closed.
+    closed_after: Option<u64>
+    /// What the session was started with.
+    options: Options
+}
+
+/// Runs `query` to its end. The clock only moves while the client waits, so nothing takes long.
+priv fn play(steps: Vec<Step>, options: Options, prompt: str = "Hello", info: str = "{}") -> Played needs { std.sys.Host, std.tasks.Tasks, Callbacks, Notes } {
+    let messages: Vec<Message> = []
+    let failure: Option<Error> = .None
+    let sent: Vec<std.json.Value> = []
+    let closed_after: Option<u64> = .None
+    let started_with = Options {}
+    let script = steps.clone()
+    let reply = answer_text(info)
+    provide { std.Log.Null, std.sys.Clock.Test, SessionStore.Memory, ScriptedCli(move script, move reply) } {
+        let ran = try read_all(prompt, options, mut messages)
+        if ran is .Err(e) { failure = .Some(e.clone()) }
+        sent = ScriptControl.sent()
+        closed_after = played_at_close()
+        started_with = ScriptControl.options()
+    }
+    Played { messages, failure, sent, closed_after, options: started_with }
+}
+
+priv fn read_all(prompt: str, options: Options, mut out: Vec<Message>) needs {
+    Transport, Callbacks, SessionStore, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks
+} fails { Error } {
+    query(prompt, options) { mut run => { while run.receive()? is .Some(message) { out.push(message) } } }?
+}
+
+/// How many steps the CLI had played when its input closed, not counting its answer to `initialize`.
+priv fn played_at_close() -> Option<u64> needs { ScriptControl } {
+    if ScriptControl.closed_at() is .Some(at) { .Some(if at > 2 { at - 2 } else { 0 }) } else { .None }
+}
+
+/// The messages by kind, such as `assistant` or `system/init`.
+priv fn kinds(messages: Vec<Message>) -> Vec<str> {
+    [match m {
+        .User(_) => "user",
+        .Assistant(_) => "assistant",
+        .System(s) => "system/${s.subtype}",
+        .Result(_) => "result",
+        .StreamEvent(_) => "stream_event",
+        .RateLimit(_) => "rate_limit",
+        .ConversationReset(_) => "conversation_reset",
+    } for m in messages]
+}
+
+/// What the CLI was sent of this type.
+priv fn of_type(sent: Vec<std.json.Value>, kind: str) -> Vec<std.json.Value> { [m.clone() for m in sent if json_str_field(m, "type") == .Some(kind.clone())] }
+
+/// The requests the client made, `initialize` first.
+priv fn requests_sent() -> Vec<std.json.Value> needs { ScriptControl } { [dig(m, "request") for m in of_type(ScriptControl.sent(), "control_request")] }
+
+/// The prompts the CLI was sent.
+priv fn prompts_sent() -> Vec<std.json.Value> needs { ScriptControl } { of_type(ScriptControl.sent(), "user") }
+
+priv fn text_blocks(m: AssistantMessage) -> Vec<str> {
+    let out: Vec<str> = []
+    for block in m.content { if block is .Text(t) { out.push(t.text.clone()) } }
+    out
+}
+
+/// Everything up to the end of the next answer.
+priv fn read_answer(mut client: Client) -> Vec<Message> needs { Transport, std.Log, std.sys.Clock } fails { Error } {
+    let answer = client.receive_response()
+    let out: Vec<Message> = []
+    while answer.next(mut client)? is .Some(message) { out.push(message) }
+    out
+}

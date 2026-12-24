@@ -1,0 +1,262 @@
+namespace claude_agents
+
+/// The CLI's command line for `options`. Values go out attached, as `--flag=value`, so one that
+/// starts with a dash can't become a flag of its own.
+priv fn build_command(options: Options, cli: str, environment: Map<str, str>, flavor: std.path.PathFlavor) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let cmd: Vec<str> = [cli.clone(), "--output-format", "stream-json", "--verbose"]
+    push_system_prompt(mut cmd, options.system_prompt)
+    match options.tools {
+        .Some(.Only(tools)) => cmd.push("--tools=${std.text.join(tools, ",")}"),
+        .Some(.ClaudeCode) => cmd.push("--tools=default"),
+        .None => {},
+    }
+    let allowed = tools_with_skills(options)?
+    push_list(mut cmd, "--allowedTools", allowed)
+    if options.max_turns is .Some(n) && n != 0 { cmd.push("--max-turns=$n") }
+    if options.max_budget_usd is .Some(usd) { cmd.push("--max-budget-usd=$usd") }
+    push_list(mut cmd, "--disallowedTools", options.disallowed_tools)
+    if options.task_budget is .Some(tokens) { cmd.push("--task-budget=$tokens") }
+    push_text(mut cmd, "--model", options.model)
+    push_text(mut cmd, "--fallback-model", options.fallback_model)
+    push_list(mut cmd, "--betas", options.betas)
+    push_text(mut cmd, "--permission-prompt-tool", options.permission_prompt_tool_name)
+    if options.permission_mode is .Some(mode) { cmd.push("--permission-mode=${mode.as_str()}") }
+    // With a session store, the store decides what to go on with, and resolved it to `resume`
+    // before this. The CLI must not go on with a local transcript the store never saw.
+    if options.continue_conversation && !options.session_store { cmd.push("--continue") }
+    if options.resume is .Some(v) { refuse_cmd_metacharacters("resume", v, flavor)? }
+    push_text(mut cmd, "--resume", options.resume)
+    if options.session_id is .Some(v) { refuse_cmd_metacharacters("session_id", v, flavor)? }
+    push_text(mut cmd, "--session-id", options.session_id)
+    if settings_value(options, environment, flavor)? is .Some(settings) && !settings.is_empty() {
+        // Two arguments: Claude Code 2.0.69 and earlier ignore the attached form. Only a path can
+        // start with a dash, and "./" names the same file.
+        cmd.push("--settings")
+        cmd.push(if settings.starts_with("-") { "./$settings" } else { settings.clone() })
+    }
+    for dir in options.add_dirs { cmd.push("--add-dir=$dir") }
+    push_mcp_servers(mut cmd, options.mcp_servers)
+    if options.include_partial_messages { cmd.push("--include-partial-messages") }
+    if options.include_hook_events { cmd.push("--include-hook-events") }
+    if options.strict_mcp_config { cmd.push("--strict-mcp-config") }
+    if options.fork_session { cmd.push("--fork-session") }
+    if options.resume_session_at is .Some(v) { refuse_cmd_metacharacters("resume_session_at", v, flavor)? }
+    push_text(mut cmd, "--resume-session-at", options.resume_session_at)
+    if options.resume_drops_turn is .Some(v) {
+        refuse_cmd_metacharacters("resume_drops_turn", v, flavor)?
+        // Empty text goes out too: the CLI refuses it, and dropping it would drop the guard.
+        cmd.push("--resume-drops-turn=$v")
+    }
+    if options.session_store { cmd.push("--session-mirror") }
+    if effective_setting_sources(options) is .Some(sources) {
+        let names: Vec<str> = [s.as_str() for s in sources]
+        cmd.push("--setting-sources=${std.text.join(names, ",")}")
+    }
+    for dir in options.plugins { cmd.push("--plugin-dir=$dir") }
+    push_extra_args(mut cmd, options)
+    push_thinking(mut cmd, options)
+    if options.effort is .Some(e) { cmd.push("--effort=${e.as_str()}") }
+    if options.output_format is .Some(format) && json_str_field(format, "type") == .Some("json_schema") && json_field(format, "schema") is .Some(schema) {
+        cmd.push("--json-schema=${schema.encode()}")
+    }
+    cmd.push("--input-format")
+    cmd.push("stream-json")
+    cmd
+}
+
+priv fn push_text(mut cmd: Vec<str>, flag: str, value: Option<str>) {
+    if value is .Some(text) && !text.is_empty() { cmd.push("$flag=$text") }
+}
+
+priv fn push_list(mut cmd: Vec<str>, flag: str, items: Vec<str>) {
+    if !items.is_empty() { cmd.push("$flag=${std.text.join(items, ",")}") }
+}
+
+priv fn push_system_prompt(mut cmd: Vec<str>, prompt: Option<SystemPrompt>) {
+    match prompt {
+        .None => cmd.push("--system-prompt="),
+        .Some(.Text(text)) => cmd.push("--system-prompt=$text"),
+        .Some(.Custom { prompt: text, .. }) => cmd.push("--system-prompt=$text"),
+        .Some(.File { path }) => cmd.push("--system-prompt-file=$path"),
+        .Some(.ClaudeCode { append, .. }) => if append is .Some(text) { cmd.push("--append-system-prompt=$text") },
+    }
+}
+
+priv fn push_mcp_servers(mut cmd: Vec<str>, servers: McpServers) {
+    let config = match servers {
+        .Named(named) => if named.is_empty() { "" } else { mcp_config_json(named).encode() },
+        .Config(text) => text.clone(),
+    }
+    if config.is_empty() { return }
+    push_flag_and_value(mut cmd, "--mcp-config", config)
+}
+
+priv fn mcp_config_json(named: Map<str, McpServerConfig>) -> std.json.Value {
+    let servers = std.json.object()
+    for name in named.keys_view() {
+        if named.get_view(name) is .Some(config) { servers.push(name, config.to_json()) }
+    }
+    let out = std.json.object()
+    out.push("mcpServers", servers.finish())
+    out.finish()
+}
+
+/// The server as the CLI wants it.
+pub fn McpServerConfig.to_json(config: McpServerConfig) -> std.json.Value {
+    let out = std.json.object()
+    match config {
+        .Stdio { command, args, env } => {
+            out.push("type", json_str("stdio"))
+            out.push("command", json_str(command))
+            if !args.is_empty() { out.push("args", json_strs(args)) }
+            if !env.is_empty() { out.push("env", json_str_map(env)) }
+        },
+        .Sse { url, headers } => push_remote_server(mut out, "sse", url, headers),
+        .Http { url, headers } => push_remote_server(mut out, "http", url, headers),
+        .Sdk(server) => {
+            out.push("type", json_str("sdk"))
+            out.push("name", json_str(server.name))
+        },
+        .Custom { name } => {
+            out.push("type", json_str("sdk"))
+            out.push("name", json_str(name))
+        },
+    }
+    out.finish()
+}
+
+priv fn push_remote_server(mut out: std.json.ObjectBuilder, kind: str, url: str, headers: Map<str, str>) {
+    out.push("type", json_str(kind))
+    out.push("url", json_str(url))
+    if !headers.is_empty() { out.push("headers", json_str_map(headers)) }
+}
+
+priv fn json_str_map(map: Map<str, str>) -> std.json.Value {
+    let out = std.json.object()
+    for key in map.keys_view() { out.push(key, json_str(map.lookup(key) ?? "")) }
+    out.finish()
+}
+
+/// One argument when the value starts with a dash, or else two: a flag declared without a value
+/// refuses the attached form.
+priv fn push_flag_and_value(mut cmd: Vec<str>, flag: str, value: str) {
+    if value.starts_with("-") {
+        cmd.push("$flag=$value")
+    } else {
+        cmd.push(flag.clone())
+        cmd.push(value.clone())
+    }
+}
+
+priv fn push_extra_args(mut cmd: Vec<str>, options: Options) {
+    for flag in options.extra_args.keys_view() {
+        // `settings_value` has merged it in, and a second --settings would replace that.
+        if flag == "settings" && options.sandbox.is_some() { continue }
+        match options.extra_args.lookup(flag) ?? .None {
+            .Some(value) => push_flag_and_value(mut cmd, "--$flag", value),
+            .None => cmd.push("--$flag"),
+        }
+    }
+}
+
+priv fn push_thinking(mut cmd: Vec<str>, options: Options) {
+    let shown: Option<ThinkingDisplay> = .None
+    match options.thinking {
+        .Some(.Adaptive { display }) => {
+            cmd.push("--thinking=adaptive")
+            shown = display
+        },
+        .Some(.Enabled { budget_tokens, display }) => {
+            cmd.push("--max-thinking-tokens=$budget_tokens")
+            shown = display
+        },
+        .Some(.Disabled) => cmd.push("--thinking=disabled"),
+        .None => if options.max_thinking_tokens is .Some(n) { cmd.push("--max-thinking-tokens=$n") },
+    }
+    match shown {
+        .Some(.Summarized) => cmd.push("--thinking-display=summarized"),
+        .Some(.Omitted) => cmd.push("--thinking-display=omitted"),
+        .None => {},
+    }
+}
+
+/// `allowed_tools` plus what `skills` needs: `Skill` for all of them, or `Skill(name)` for each.
+priv fn tools_with_skills(options: Options) -> Vec<str> fails { Error } {
+    let tools = options.allowed_tools.clone()
+    match options.skills {
+        .None => {},
+        .Some(.All) => if !tools.contains("Skill") { tools.push("Skill") },
+        .Some(.Only(names)) => for name in names {
+            check_skill_name(name)?
+            let rule = "Skill($name)"
+            if !tools.contains(rule) { tools.push(rule) }
+        },
+    }
+    tools
+}
+
+/// With `skills` set, the user's and the project's settings load by default, so skills are found.
+priv fn effective_setting_sources(options: Options) -> Option<Vec<SettingSource>> {
+    if options.setting_sources.is_some() || options.skills.is_none() { return options.setting_sources.clone() }
+    .Some([.User, .Project])
+}
+
+/// Refuses a skill name that can't ride in a `Skill(name)` rule, or that could never match a skill.
+/// The CLI splits `--allowedTools` at commas and spaces before it reads escapes, so nothing can be
+/// escaped here.
+priv fn check_skill_name(name: str) fails { Error } {
+    if name.trim().is_empty() { fail .Invalid { message: "Skill names must be non-empty strings" } }
+    let why = if name != name.trim() {
+        "leading or trailing whitespace can never match — the Skill tool trims the invoked name."
+    } else if has_rule_delimiter(name) {
+        "parentheses, commas, control characters, and byte-order marks are not allowed. Names match the skill's directory name, or 'plugin:skill' for plugin-qualified skills."
+    } else if name == "*" {
+        "use Skills.All to enable every skill."
+    } else if name.ends_with(":*") || name.ends_with(" *") {
+        "wildcard-suffix names are not allowed; list each skill by its exact name."
+    } else if name.starts_with("/") {
+        "skill names may not start with '/'. The skills option takes the canonical name, not the slash-command form."
+    } else if name.contains("\\\\") {
+        "consecutive backslashes are not allowed — the per-rule parser collapses them, so the rule would name a different skill."
+    } else if name.ends_with("\\") {
+        "names may not end with an unpaired backslash."
+    } else { "" }
+    if !why.is_empty() { fail .Invalid { message: "Invalid skill name '$name': $why" } }
+}
+
+priv fn has_rule_delimiter(name: str) -> bool {
+    for c in name.chars() {
+        if c == '(' || c == ')' || c == ',' || c < 0x20 || (c >= 0x7f && c <= 0x9f) || c == 0xfeff { return true }
+    }
+    false
+}
+
+/// The CLI's environment: this program's own, then `Options.env`, then what the SDK needs.
+priv fn cli_environment(options: Options, inherited: Map<str, str>) -> Map<str, str> {
+    let env: Map<str, str> = Map.new()
+    // With it the CLI would think it runs inside a Claude Code session.
+    inherited.for_each({ key, value => if key != "CLAUDECODE" { env.insert(key.clone(), value.clone()) } })
+    env.insert("CLAUDE_CODE_ENTRYPOINT", "sdk-py")
+    options.env.for_each({ key, value => env.insert(key.clone(), value.clone()) })
+    env.insert("CLAUDE_AGENT_SDK_VERSION", UPSTREAM_VERSION.clone())
+    // An app label from an outer session names that session's app.
+    let _ = env.shift_remove("CLAUDE_AGENT_SDK_DERIVED_CLIENT_APP")
+    if options.client_app is .Some(app) { env.insert("CLAUDE_AGENT_SDK_CLIENT_APP", app.clone()) }
+    if options.trace is .Some(span) && span.to_traceparent() is .Some(parent) {
+        if !options.env.contains("TRACESTATE") { let _ = env.shift_remove("TRACESTATE") }
+        if !options.env.contains("TRACEPARENT") { env.insert("TRACEPARENT", parent) }
+    }
+    if !reads_session_state_chosen(env) { env.insert("CLAUDE_CODE_SDK_READS_SESSION_STATE", "1") }
+    if options.enable_file_checkpointing { env.insert("CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING", "true") }
+    if options.cwd is .Some(cwd) && !cwd.is_empty() { env.insert("PWD", cwd.clone()) }
+    env
+}
+
+/// Whether the caller chose `CLAUDE_CODE_SDK_READS_SESSION_STATE`, in any case. It asks the CLI for
+/// frames that say when a run is over; the client reads them and keeps them to itself.
+priv fn reads_session_state_chosen(env: Map<str, str>) -> bool {
+    for key in env.keys_view() {
+        if lowered(key) == "claude_code_sdk_reads_session_state" { return true }
+    }
+    false
+}

@@ -1,0 +1,246 @@
+namespace claude_agents
+
+/// The entries of a transcript, and how they hang together. An entry names the one it follows, so
+/// a transcript is a tree: retries and subagents branch off.
+priv struct Transcript {
+    entries: Vec<std.json.Value>
+    ids: Vec<str>
+    /// The last entry of each id, in the order the ids first came.
+    known: Vec<u64>
+    /// Where an id stands in `known`.
+    places: Map<str, u64>
+}
+
+/// Keeps the entries that can be part of a conversation. Titles, tags and the like have no place in
+/// the tree.
+priv fn transcript_of(raw: Vec<std.json.Value>) -> Transcript {
+    let entries: Vec<std.json.Value> = []
+    let ids: Vec<str> = []
+    let known: Vec<u64> = []
+    let places: Map<str, u64> = Map.new()
+    for entry in raw {
+        if !is_transcript_kind(json_str_field(entry, "type") ?? "") { continue }
+        let .Some(id) = json_str_field(entry, "uuid") else { continue }
+        if places.lookup(id) is .Some(place) { known[place] = entries.len() } else {
+            places.insert(id.clone(), known.len())
+            known.push(entries.len())
+        }
+        entries.push(entry.clone())
+        ids.push(id)
+    }
+    Transcript { entries, ids, known, places }
+}
+
+priv fn is_transcript_kind(kind: str) -> bool { kind == "user" || kind == "assistant" || kind == "progress" || kind == "system" || kind == "attachment" }
+
+/// The objects in lines of JSON. Lines that hold none are skipped.
+priv fn objects_in(jsonl: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for line in jsonl.split("\n") {
+        let entry = json_object_in(line)
+        if entry.len() > 0 { out.push(entry) }
+    }
+    out
+}
+
+priv fn Transcript.kind(t: Transcript, at: u64) -> str { json_str_field(t.entries[at], "type") ?? "" }
+
+pub fn Transcript.is_message(t: Transcript, at: u64) -> bool {
+    let kind = t.kind(at)
+    kind == "user" || kind == "assistant"
+}
+
+pub fn Transcript.says(t: Transcript, at: u64, key: str) -> bool { json_truthy(json_field(t.entries[at], key) ?? .Null) }
+
+priv fn Transcript.find(t: Transcript, id: str) -> Option<u64> { if t.places.lookup(id) is .Some(place) { .Some(t.known[place]) } else { .None } }
+
+priv fn Transcript.parent(t: Transcript, at: u64) -> Option<u64> {
+    let id = json_str_field(t.entries[at], "parentUuid") ?? ""
+    if id.is_empty() { .None } else { t.find(id) }
+}
+
+/// `at` and all it follows, oldest first.
+priv fn Transcript.path_to(t: Transcript, at: u64) -> Vec<u64> {
+    let path: Vec<u64> = []
+    let seen: Set<str> = Set.new()
+    let next: Option<u64> = .Some(at)
+    while next is .Some(here) {
+        if !seen.insert(t.ids[here].clone()) { break }
+        path.push(here)
+        next = t.parent(here)
+    }
+    path.reverse()
+    path
+}
+
+/// The conversation: the path to the newest message that no other follows, with the parallel tool
+/// calls that branch off it put back.
+pub fn Transcript.conversation(t: Transcript) -> Vec<u64> {
+    let followed: Set<str> = Set.new()
+    for entry in t.entries { if json_str_field(entry, "parentUuid") is .Some(id) { let _ = followed.insert(id.clone()) } }
+    let newest: Option<u64> = .None
+    let newest_of_all: Option<u64> = .None
+    for at in 0..t.entries.len() {
+        if followed.contains(t.ids[at]) { continue }
+        let .Some(leaf) = t.last_message_before(at) else { continue }
+        let place = t.find(t.ids[leaf]) ?? leaf
+        if place >= (newest_of_all ?? 0) { newest_of_all = .Some(place) }
+        if !t.says(leaf, "isSidechain") && !t.says(leaf, "teamName") && !t.says(leaf, "isMeta") && place >= (newest ?? 0) { newest = .Some(place) }
+    }
+    let .Some(leaf) = if newest.is_some() { newest } else { newest_of_all } else { return [] }
+    t.with_parallel_calls(t.path_to(leaf))
+}
+
+/// The nearest message at `at` or before it.
+priv fn Transcript.last_message_before(t: Transcript, at: u64) -> Option<u64> {
+    let path = t.path_to(at)
+    for i in 0..path.len() {
+        let here = path[path.len() - 1 - i]
+        if t.is_message(here) { return .Some(here) }
+    }
+    .None
+}
+
+/// A subagent's conversation: the path to its last message.
+pub fn Transcript.subagent_conversation(t: Transcript) -> Vec<u64> {
+    for i in 0..t.entries.len() {
+        let at = t.entries.len() - 1 - i
+        if t.is_message(at) { return t.path_to(t.find(t.ids[at]) ?? at) }
+    }
+    []
+}
+
+/// The id of the response an assistant entry is a piece of.
+priv fn Transcript.response_id(t: Transcript, at: u64) -> str {
+    if t.kind(at) != "assistant" { return "" }
+    json_str_field(json_field(t.entries[at], "message") ?? .Null, "id") ?? ""
+}
+
+/// The ids in the message's blocks of one kind.
+priv fn Transcript.block_ids(t: Transcript, at: u64, kind: str, key: str) -> Vec<str> {
+    let blocks = json_items(json_field(json_field(t.entries[at], "message") ?? .Null, "content") ?? .Null)
+    let ids: Vec<str> = []
+    for b in blocks { if json_str_field(b, "type") == .Some(kind.clone()) && json_str_field(b, key) is .Some(id) { ids.push(id.clone()) } }
+    ids
+}
+
+priv fn Transcript.calls(t: Transcript, at: u64) -> Vec<str> { t.block_ids(at, "tool_use", "id") }
+
+priv fn Transcript.answers(t: Transcript, at: u64) -> Vec<str> { t.block_ids(at, "tool_result", "tool_use_id") }
+
+priv fn Transcript.is_tool_result(t: Transcript, at: u64) -> bool {
+    if t.kind(at) != "user" || (json_str_field(t.entries[at], "parentUuid") ?? "").is_empty() { return false }
+    for b in json_items(json_field(json_field(t.entries[at], "message") ?? .Null, "content") ?? .Null) { if json_str_field(b, "type") == .Some("tool_result") { return true } }
+    false
+}
+
+priv fn Transcript.same_writer(t: Transcript, a: u64, b: u64) -> bool {
+    t.says(a, "isSidechain") == t.says(b, "isSidechain") && json_field(t.entries[a], "agentId") == json_field(t.entries[b], "agentId")
+}
+
+/// The pieces of one response with parallel tool calls, and the results that belong to them.
+priv struct ToolLinks {
+    /// The entries of each response.
+    pieces: Map<str, Vec<u64>>
+    /// The entry that made each call, or none when two responses claim it.
+    callers: Map<str, Option<u64>>
+    /// The results of the calls in an entry.
+    results: Map<u64, Vec<u64>>
+}
+
+priv fn add_to<K: std.Eq + std.Hash>(mut lists: Map<K, Vec<u64>>, move key: K, at: u64) {
+    let place = lists.ensure(move key, [])
+    lists.push_at(place, at)
+}
+
+priv fn Transcript.tool_links(t: Transcript) -> ToolLinks {
+    let pieces: Map<str, Vec<u64>> = Map.new()
+    let callers: Map<str, Option<u64>> = Map.new()
+    let results: Map<u64, Vec<u64>> = Map.new()
+    let answers: Vec<u64> = []
+    for at in t.known {
+        let response = t.response_id(at)
+        if response.is_empty() {
+            if t.is_tool_result(at) { answers.push(at) }
+            continue
+        }
+        for call in t.calls(at) {
+            let claimed = callers.lookup(call)
+            let disputed = if claimed is .Some(owner) { owner is .None || t.response_id(owner ?? at) != response } else { false }
+            callers.insert(call.clone(), if disputed { .None } else { .Some(at) })
+        }
+        add_to(mut pieces, response, at)
+    }
+    for at in answers {
+        if t.parent(at) is .Some(parent) { add_to(mut results, parent, at) }
+        if json_str_field(t.entries[at], "sourceToolAssistantUUID") is .Some(source) && t.find(source) is .Some(caller) && t.same_writer(at, caller) { add_to(mut results, caller, at) }
+        for call in t.answers(at) {
+            if (callers.lookup(call) ?? .None) is .Some(caller) && t.same_writer(at, caller) { add_to(mut results, caller, at) }
+        }
+    }
+    ToolLinks { pieces, callers, results }
+}
+
+/// Claude Code writes each parallel tool call as an entry of its own, and each result follows its own
+/// call. A path through them takes in only one result, so the others are put after the last call.
+priv fn Transcript.with_parallel_calls(t: Transcript, path: Vec<u64>) -> Vec<u64> {
+    let last_piece: Map<str, u64> = Map.new()
+    let responses: Vec<str> = []
+    for at in path {
+        let response = t.response_id(at)
+        if response.is_empty() { continue }
+        if !last_piece.contains(response) { responses.push(response.clone()) }
+        last_piece.insert(response, at)
+    }
+    if responses.is_empty() { return path.clone() }
+    let links = t.tool_links()
+    let placed: Set<u64> = Set.new()
+    for at in path { let _ = placed.insert(at) }
+    let inserts: Map<u64, Vec<u64>> = Map.new()
+    for response in responses {
+        let found = t.missing_pieces(path, links, response, placed)
+        for at in found { let _ = placed.insert(at) }
+        if last_piece.lookup(response) is .Some(anchor) && !found.is_empty() { inserts.insert(anchor, found) }
+    }
+    let out: Vec<u64> = []
+    for at in path {
+        out.push(at)
+        for more in inserts.lookup(at) ?? [] { out.push(more) }
+    }
+    out
+}
+
+/// The calls and results of a response that the path leaves out, each in the order they were written.
+priv fn Transcript.missing_pieces(t: Transcript, path: Vec<u64>, links: ToolLinks, response: str, placed: Set<u64>) -> Vec<u64> {
+    let pieces = links.pieces.lookup(response) ?? []
+    let calls: Vec<u64> = [at for at in pieces if !placed.contains(at)]
+    let results: Vec<u64> = []
+    let strays: Vec<u64> = []
+    let collected: Set<u64> = Set.new()
+    for piece in pieces {
+        for at in links.results.lookup(piece) ?? [] {
+            if placed.contains(at) || !collected.insert(at) { continue }
+            let parent = t.parent(at)
+            if parent is .Some(p) && pieces.contains(p) { results.push(at) } else { strays.push(at) }
+        }
+    }
+    // A result whose parent is elsewhere counts only when it answers a call that has no other result.
+    let answered: Set<str> = Set.new()
+    for at in path { for call in t.answers(at) { let _ = answered.insert(call.clone()) } }
+    for at in results { for call in t.answers(at) { let _ = answered.insert(call.clone()) } }
+    strays.sort_by_key({ at => t.places.lookup(t.ids[at]) ?? 0 })
+    for at in strays {
+        let answers = t.answers(at)
+        let wanted = false
+        for call in answers {
+            if !answered.contains(call) && (links.callers.lookup(call) ?? .None) is .Some(caller) && pieces.contains(caller) { wanted = true }
+        }
+        if !wanted { continue }
+        for call in answers { let _ = answered.insert(call.clone()) }
+        results.push(at)
+    }
+    calls.sort_by_key({ at => json_str_field(t.entries[at], "timestamp") ?? "" })
+    results.sort_by_key({ at => json_str_field(t.entries[at], "timestamp") ?? "" })
+    for at in results { calls.push(at) }
+    calls
+}

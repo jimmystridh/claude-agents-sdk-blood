@@ -1,0 +1,213 @@
+namespace claude_agents
+
+test "streaming_client: test_auto_connect_with_context_manager" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Callbacks.Silent, KeptNotes, SessionStore.Memory, ScriptedCli([], answer_text("{}")) } {
+        with_client(Options {}) { mut _client => {
+            assert requests_sent().len() == 1
+            assert !ScriptControl.is_closed()
+        } }?
+        assert ScriptControl.is_closed()
+    }
+}
+
+test "streaming_client: test_boolean_option_sent_in_initialize" {
+    let cases: Vec<(Options, str)> = [
+        (Options { forward_subagent_text: true }, "forwardSubagentText"),
+        (Options { ask_when_auto_mode_cannot_check: true }, "askWhenAutoModeCannotCheck"),
+    ]
+    for (enabled, field) in cases {
+        for options in [enabled.clone(), Options {}] {
+            provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Callbacks.Silent, KeptNotes, SessionStore.Memory, ScriptedCli([], answer_text("{}")) } {
+                open_and_leave(options)?
+                let expected: Option<std.json.Value> = if options == enabled { .Some(json_bool(true)) } else { .None }
+                assert json_member(requests_sent()[0], field) == expected
+            }
+        }
+    }
+}
+
+test "streaming_client: test_query" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Callbacks.Silent, KeptNotes, SessionStore.Memory, ScriptedCli([], answer_text("{}")) } {
+        with_client(Options {}) { mut client => client.query("Test message")? }?
+        let prompts = prompts_sent()
+        assert prompts.len() == 1
+        assert dig(prompts[0], "message.content") == json_str("Test message")
+        assert dig(prompts[0], "session_id") == json_str("default")
+    }
+}
+
+test "streaming_client: test_send_message_with_session_id" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Callbacks.Silent, KeptNotes, SessionStore.Memory, ScriptedCli([], answer_text("{}")) } {
+        with_client(Options {}) { mut client => client.query("Test", "custom-session")? }?
+        assert dig(prompts_sent()[0], "session_id") == json_str("custom-session")
+    }
+}
+
+test "streaming_client: test_receive_messages" {
+    let steps: Vec<Step> = [says("Hello!"), .Say(r#"{"type":"user","message":{"role":"user","content":"Hi there"}}"#)]
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Callbacks.Silent, KeptNotes, SessionStore.Memory, ScriptedCli(move steps, answer_text("{}")) } {
+        with_client(Options {}) { mut client => {
+            let first = client.receive()?
+            assert first is .Some(.Assistant(_))
+            if first is .Some(.Assistant(m)) { assert text_blocks(m) == ["Hello!"] }
+            let second = client.receive()?
+            assert second is .Some(.User(_))
+            if second is .Some(.User(m)) { assert m.content == .Text("Hi there") }
+        } }?
+    }
+}
+
+test "streaming_client: test_receive_response" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Callbacks.Silent, KeptNotes, SessionStore.Memory, ScriptedCli([says("Answer"), .Say(RESULT.clone()), says("Should not see this")], answer_text("{}")) } {
+        with_client(Options {}) { mut client => assert kinds(read_answer(mut client)?) == ["assistant", "result"] }?
+    }
+}
+
+test "streaming_client: test_interrupt" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Callbacks.Silent, KeptNotes, SessionStore.Memory, ScriptedCli([.Await("interrupt"), answered()], answer_text("{}")) } {
+        with_client(Options {}) { mut client => client.interrupt()? }?
+        assert same_json(requests_sent()[1], r#"{"subtype":"interrupt"}"#)?
+    }
+}
+
+test "streaming_client: test_reconnect_mcp_server" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Callbacks.Silent, KeptNotes, SessionStore.Memory, ScriptedCli([.Await("mcp_reconnect"), answered()], answer_text("{}")) } {
+        with_client(Options {}) { mut client => client.reconnect_mcp_server("my-server")? }?
+        assert same_json(requests_sent()[1], r#"{"subtype":"mcp_reconnect","serverName":"my-server"}"#)?
+    }
+}
+
+test "streaming_client: test_toggle_mcp_server" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Callbacks.Silent, KeptNotes, SessionStore.Memory, ScriptedCli([.Await("mcp_toggle"), answered()], answer_text("{}")) } {
+        with_client(Options {}) { mut client => client.toggle_mcp_server("my-server", false)? }?
+        assert same_json(requests_sent()[1], r#"{"subtype":"mcp_toggle","serverName":"my-server","enabled":false}"#)?
+    }
+}
+
+test "streaming_client: test_toggle_mcp_server_enabled_true" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Callbacks.Silent, KeptNotes, SessionStore.Memory, ScriptedCli([.Await("mcp_toggle"), answered()], answer_text("{}")) } {
+        with_client(Options {}) { mut client => client.toggle_mcp_server("other-server", true)? }?
+        assert same_json(requests_sent()[1], r#"{"subtype":"mcp_toggle","serverName":"other-server","enabled":true}"#)?
+    }
+}
+
+test "streaming_client: test_stop_task" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Callbacks.Silent, KeptNotes, SessionStore.Memory, ScriptedCli([.Await("stop_task"), answered()], answer_text("{}")) } {
+        with_client(Options {}) { mut client => client.stop_task("task-abc123")? }?
+        assert same_json(requests_sent()[1], r#"{"subtype":"stop_task","task_id":"task-abc123"}"#)?
+    }
+}
+
+test "streaming_client: test_get_mcp_status" {
+    let status = r#"{"mcpServers":[
+        {"name":"my-http-server","status":"connected","serverInfo":{"name":"my-http-server","version":"1.0.0"},
+         "config":{"type":"http","url":"https://example.com/mcp"},"scope":"project",
+         "tools":[{"name":"greet","description":"Greet a user","annotations":{"readOnly":true}},{"name":"reset"}]},
+        {"name":"failed-server","status":"failed","error":"Connection refused"},
+        {"name":"proxy-server","status":"needs-auth","config":{"type":"claudeai-proxy","url":"https://claude.ai/proxy","id":"proxy-123"}}
+    ]}"#
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Callbacks.Silent, KeptNotes, SessionStore.Memory, ScriptedCli([.Await("mcp_status"), answered(status)], answer_text("{}")) } {
+        let servers: Vec<McpServerStatus> = []
+        with_client(Options {}) { mut client => { servers = client.mcp_status()? } }?
+        assert servers.len() == 3
+        let connected = servers[0].clone()
+        assert connected.name == "my-http-server"
+        assert connected.status == "connected"
+        assert connected.server_info == .Some(McpServerStatus.Info { name: "my-http-server", version: "1.0.0" })
+        let config = connected.config ?? .Null
+        assert dig(config, "type") == json_str("http")
+        assert dig(config, "url") == json_str("https://example.com/mcp")
+        assert connected.scope == .Some("project")
+        assert connected.tools == .Some([
+            McpServerStatus.Tool { name: "greet", description: .Some("Greet a user"), read_only: .Some(true) },
+            McpServerStatus.Tool { name: "reset" },
+        ])
+        assert servers[1].name == "failed-server"
+        assert servers[1].status == "failed"
+        assert servers[1].error == .Some("Connection refused")
+        assert servers[2].name == "proxy-server"
+        assert servers[2].status == "needs-auth"
+        assert same_json(servers[2].config ?? .Null, r#"{"type":"claudeai-proxy","url":"https://claude.ai/proxy","id":"proxy-123"}"#)?
+    }
+}
+
+test "streaming_client: test_get_context_usage" {
+    let sent = r##"{"categories":[{"name":"System prompt","tokens":3200,"color":"#abc"},{"name":"Messages","tokens":61400,"color":"#def"}],
+        "totalTokens":98200,"maxTokens":155000,"rawMaxTokens":200000,"percentage":49.1,"model":"claude-sonnet-4-5","isAutoCompactEnabled":true,
+        "memoryFiles":[{"path":"CLAUDE.md","type":"project","tokens":512}],
+        "mcpTools":[{"name":"search","serverName":"ref","tokens":164,"isLoaded":true}],
+        "agents":[{"agentType":"coder","source":"sdk","tokens":299}],"gridRows":[],"apiUsage":null}"##
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Callbacks.Silent, KeptNotes, SessionStore.Memory, ScriptedCli([.Await("get_context_usage"), answered(sent)], answer_text("{}")) } {
+        with_client(Options {}) { mut client => {
+            let usage = client.context_usage()?
+            assert usage.total_tokens == 98_200
+            assert usage.max_tokens == 155_000
+            assert usage.percentage == 49.1
+            assert usage.model == "claude-sonnet-4-5"
+            assert usage.is_auto_compact_enabled
+            assert usage.categories.len() == 2
+            assert usage.categories[0].name == "System prompt"
+            assert usage.categories[0].tokens == 3_200
+            assert dig(usage.data, "mcpTools.0.serverName") == json_str("ref")
+            assert dig(usage.data, "agents.0.tokens") == value("299")?
+        } }?
+    }
+}
+
+test "streaming_client: test_client_with_options" {
+    let options = Options { cwd: .Some("/custom/path"), allowed_tools: ["Read", "Write"], system_prompt: .Some(.Text("Be helpful")) }
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Callbacks.Silent, KeptNotes, SessionStore.Memory, ScriptedCli([], answer_text("{}")) } {
+        open_and_leave(options)?
+        assert ScriptControl.options() == options
+    }
+}
+
+/// Answers `initialize`, keeps the prompts in a file and reports a result at the end of its input.
+priv const PROMPT_COUNTER: str = r#"
+while read -r line; do
+    case "$line" in
+    *'"type":"control_request"'*)
+        id=$(printf '%s' "$line" | sed 's/.*"request_id":"\([^"]*\)".*/\1/')
+        echo '{"type":"control_response","response":{"subtype":"success","request_id":"'"$id"'","response":{"commands":[],"output_style":"default"}}}'
+        ;;
+    *) printf '%s\n' "$line" >> "$D/prompts" ;;
+    esac
+done
+[ "$(wc -l < "$D/prompts")" -eq 2 ] || exit 1
+echo '{"type":"result","subtype":"success","duration_ms":100,"duration_api_ms":50,"is_error":false,"num_turns":1,"session_id":"test","total_cost_usd":0.001}'
+"#
+
+test "streaming_client: test_query_with_async_iterable" {
+    let prompts: Vec<std.json.Value> = [user_message("First", ""), user_message("Second", "")]
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Callbacks.Silent } {
+        provide { NoStore, Transport.Subprocess } {
+            with_folder { folder => {
+                let messages: Vec<Message> = []
+                query_messages(prompts, Options { cli_path: .Some(fake_cli(folder, PROMPT_COUNTER)?) }) { mut run => {
+                    while run.receive()? is .Some(message) { messages.push(message) }
+                } }?
+                assert kinds(messages) == ["result"]
+                let received = std.sys.Fs.read_text("$folder/prompts")?.lines()
+                assert received[0].contains("\"First\"")
+                assert received[1].contains("\"Second\"")
+            } }?
+        }
+    }
+}
+
+test "streaming_client: test_context_manager_with_exception" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Callbacks.Silent, KeptNotes, SessionStore.Memory, ScriptedCli([], answer_text("{}")) } {
+        let text = try {
+            with_client(Options {}) { mut _client => fail CallbackError { message: "Test error" } }?
+            "none"
+        } catch { CallbackError { message } => message, e => e.text() }
+        assert text == "Test error"
+        assert ScriptControl.is_closed()
+    }
+}
+
+test "streaming_client: test_receive_response_list_comprehension" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, Callbacks.Silent, KeptNotes, SessionStore.Memory, ScriptedCli([says("Hello"), says("World"), .Say(RESULT.clone())], answer_text("{}")) } {
+        with_client(Options {}) { mut client => assert kinds(read_answer(mut client)?) == ["assistant", "assistant", "result"] }?
+    }
+}

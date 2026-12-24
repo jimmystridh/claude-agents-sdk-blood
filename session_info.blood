@@ -1,0 +1,170 @@
+namespace claude_agents
+
+/// The first text `"key":"..."` holds in `text`, found without parsing the JSON around it, which may
+/// be cut off.
+priv fn text_field(text: str, key: str) -> Option<str> {
+    for pattern in ["\"$key\":\"", "\"$key\": \""] {
+        let at = text.find(pattern) ?? { continue }
+        let start = at + pattern.len()
+        let end = closing_quote(text, start)
+        if end < text.len() { return .Some(unescaped(text[start..end].clone())) }
+    }
+    .None
+}
+
+/// The last text `"key":"..."` holds in `text`.
+priv fn last_text_field(text: str, key: str) -> Option<str> {
+    let last: Option<str> = .None
+    for pattern in ["\"$key\":\"", "\"$key\": \""] {
+        let from: u64 = 0
+        while from < text.len() {
+            let at = text.find_from(pattern, from) ?? { break }
+            let start = at + pattern.len()
+            let end = closing_quote(text, start)
+            if end < text.len() { last = .Some(unescaped(text[start..end].clone())) }
+            from = end + 1
+        }
+    }
+    last
+}
+
+priv fn closing_quote(text: str, start: u64) -> u64 {
+    let at = start
+    while at < text.len() && text.byte(at) != '"' { at += if text.byte(at) == '\\' { 2 } else { 1 } }
+    at
+}
+
+priv fn unescaped(raw: str) -> str {
+    if !raw.contains("\\") { return raw.clone() }
+    let parsed = try std.json.Value.parse("\"$raw\"")
+    if parsed is .Ok(v) { v.as_str() ?? raw.clone() } else { raw.clone() }
+}
+
+/// `s` without the white space around it, which Python's `strip` takes to include Unicode's.
+priv fn stripped(s: str) -> str {
+    let start = s.len()
+    let end: u64 = 0
+    let at: u64 = 0
+    for c in s.chars() {
+        let next = at + char_length(c)
+        if !is_white(c) {
+            if start > at { start = at }
+            end = next
+        }
+        at = next
+    }
+    if end == 0 { "" } else { s[start..end].clone() }
+}
+
+priv fn without_trailing_white(s: str) -> str {
+    let kept = stripped("|$s")
+    kept[1..kept.len()].clone()
+}
+
+priv fn char_length(c: u32) -> u64 { if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x1_0000 { 3 } else { 4 } }
+
+priv fn is_white(c: u32) -> bool {
+    (c >= 9 && c <= 13) || (c >= 28 && c <= 32) || c == 0x85 || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000
+}
+
+/// The first prompt a person would recognise, and the first slash command, which stands in for it.
+priv struct FirstPrompt { prompt: Option<str> = .None, command: Option<str> = .None }
+
+/// Looks at the texts of one user message.
+pub fn FirstPrompt.look(mut f: FirstPrompt, texts: Vec<str>) {
+    for raw in texts {
+        let text = stripped(raw.replace("\n", " "))
+        if text.is_empty() { continue }
+        if command_name(text) is .Some(name) {
+            if (f.command ?? "").is_empty() { f.command = .Some(name) }
+            continue
+        }
+        if is_made_by_cli(text) { continue }
+        let short = first_chars(text, 200)
+        f.prompt = .Some(if short.len() < text.len() { "${without_trailing_white(short)}…" } else { text })
+        return
+    }
+}
+
+pub fn FirstPrompt.text(f: FirstPrompt) -> Option<str> {
+    first_said([f.prompt.clone(), f.command.clone()])
+}
+
+priv fn command_name(text: str) -> Option<str> {
+    let open = text.find("<command-name>") ?? { return .None }
+    let start = open + "<command-name>".len()
+    let end = text.find_from("</command-name>", start) ?? { return .None }
+    .Some(text[start..end].clone())
+}
+
+/// Messages that Claude Code writes in the user's name.
+priv fn is_made_by_cli(text: str) -> bool {
+    for mark in ["<local-command-stdout>", "<session-start-hook>", "<tick>", "<goal>"] { if text.starts_with(mark) { return true } }
+    if text.starts_with("[Request interrupted by user") && text.contains("]") { return true }
+    (text.starts_with("<ide_opened_file>") && text.ends_with("</ide_opened_file>")) || (text.starts_with("<ide_selection>") && text.ends_with("</ide_selection>"))
+}
+
+/// The texts in the message of a transcript entry.
+priv fn entry_texts(entry: std.json.Value) -> Vec<str> {
+    let content = json_field(json_field(entry, "message") ?? .Null, "content") ?? .Null
+    if content.as_str() is .Some(text) { return [text.clone()] }
+    let texts: Vec<str> = []
+    for block in json_items(content) {
+        if json_str_field(block, "type") == .Some("text") && json_str_field(block, "text") is .Some(text) { texts.push(text.clone()) }
+    }
+    texts
+}
+
+priv fn says_true(line: str, key: str) -> bool { line.contains("\"$key\":true") || line.contains("\"$key\": true") }
+
+/// The first prompt in the start of a transcript, whose last line may be cut off.
+priv fn first_prompt_in(head: str) -> Option<str> {
+    let found = FirstPrompt {}
+    for line in head.split("\n") {
+        if !line.contains("\"type\":\"user\"") && !line.contains("\"type\": \"user\"") { continue }
+        if line.contains("\"tool_result\"") || says_true(line, "isMeta") || says_true(line, "isCompactSummary") { continue }
+        let entry = json_object_in(line)
+        if json_str_field(entry, "type") != .Some("user") { continue }
+        found.look(entry_texts(entry))
+        if found.prompt.is_some() { break }
+    }
+    found.text()
+}
+
+/// The first of these that says anything.
+priv fn first_said(options: Vec<Option<str>>) -> Option<str> {
+    for o in options { if o is .Some(text) && !text.is_empty() { return .Some(text.clone()) } }
+    .None
+}
+
+priv fn timestamp_ms(text: str) -> Option<i64> {
+    let parsed = try std.time.parse_rfc3339(text)
+    if parsed is .Ok(t) { .Some(t.ns / 1_000_000) } else { .None }
+}
+
+/// What a listing shows about a session, or `.None` for a subagent's and for one with nothing to
+/// show.
+priv fn session_info_from(session_id: str, ends: TranscriptEnds, project_path: Option<str>) -> Option<SessionInfo> {
+    let first_line = ends.head.split("\n")[0].clone()
+    if says_true(first_line, "isSidechain") { return .None }
+    let custom_title = first_said([
+        last_text_field(ends.tail, "customTitle"), last_text_field(ends.head, "customTitle"),
+        last_text_field(ends.tail, "aiTitle"), last_text_field(ends.head, "aiTitle"),
+    ])
+    let first_prompt = first_prompt_in(ends.head)
+    let summary = first_said([custom_title.clone(), last_text_field(ends.tail, "lastPrompt"), last_text_field(ends.tail, "summary"), first_prompt.clone()])?
+    let tag: Option<str> = .None
+    for line in ends.tail.split("\n") { if line.starts_with("{\"type\":\"tag\"") { tag = last_text_field(line, "tag") } }
+    .Some(SessionInfo {
+        session_id: session_id.clone(),
+        summary,
+        last_modified: ends.modified,
+        file_size: .Some(ends.size),
+        custom_title,
+        first_prompt,
+        git_branch: first_said([last_text_field(ends.tail, "gitBranch"), text_field(ends.head, "gitBranch")]),
+        cwd: first_said([text_field(ends.head, "cwd"), project_path.clone()]),
+        tag: first_said([tag]),
+        created_at: timestamp_ms(text_field(ends.head, "timestamp") ?? ""),
+    })
+}

@@ -1,0 +1,156 @@
+namespace claude_agents
+
+/// Where transcripts are kept besides the CLI's own files. With `Options.session_store` set, the
+/// SDK copies every transcript to it, and resumes sessions from it.
+///
+/// Only `append` and `load` are required. An operation that a store leaves out fails with
+/// `.NotSupported`, and the SDK does without it where it can. Entries are the CLI's own: keep each as
+/// it is, though the order of its members doesn't matter. `StoreContract` checks a store.
+pub shareable service SessionStore default SessionStore.Memory {
+    /// Adds entries to a transcript, in this order and after those it has.
+    fn append(key: SessionKey, entries: Vec<std.json.Value>) fails { SessionStore.Error };
+    /// The entries of a transcript in the order they were added, or `.None` if it isn't there.
+    fn load(key: SessionKey) -> Option<Vec<std.json.Value>> fails { SessionStore.Error };
+    /// The sessions of a project, without subagents.
+    fn list_sessions(_project_key: str) -> Vec<StoredSession> fails { SessionStore.Error } { fail .NotSupported }
+    /// The summaries that `append` made with `fold_session_summary`. They save a list of sessions
+    /// from loading every transcript.
+    fn list_session_summaries(_project_key: str) -> Vec<SessionSummary> fails { SessionStore.Error } { fail .NotSupported }
+    /// Removes a transcript. Without a `subpath` its subagents' transcripts go with it.
+    fn delete(_key: SessionKey) fails { SessionStore.Error } { fail .NotSupported }
+    /// The subpaths a session has transcripts for. The key has none itself.
+    fn list_subkeys(_key: SessionKey) -> Vec<str> fails { SessionStore.Error } { fail .NotSupported }
+}
+
+@derive(Eq, Show)
+pub enum SessionStore.Error {
+    /// The store leaves this operation out.
+    NotSupported
+    Failed { message: str }
+}
+
+pub fn SessionStore.Error.text(e: SessionStore.Error) -> str {
+    match e {
+        .NotSupported => "The session store doesn't support this operation",
+        .Failed { message } => message.clone(),
+    }
+}
+
+priv fn store_failure(e: SessionStore.Error) -> Error { .Failed { message: e.text() } }
+
+/// Keeps transcripts in memory until the program ends, for tests and as an example.
+pub layer SessionStore.Memory: SessionStore, SessionStore.MemoryControl needs { std.sys.Clock } {
+    let kept: std.sync.Shared<std.sync.Mutex<KeptSessions>> = std.sync.Shared.new_mutex<KeptSessions>(KeptSessions {})
+
+    fn append(key: SessionKey, entries: Vec<std.json.Value>) fails { SessionStore.Error } {
+        let now = wall_ms()
+        std.sync.Shared.with_mutex(kept, { mut k => KeptSessions.append(mut k, key, entries, now) })
+    }
+
+    fn load(key: SessionKey) -> Option<Vec<std.json.Value>> fails { SessionStore.Error } {
+        std.sync.Shared.with_mutex(kept, { mut k => if k.transcripts.get_view(key) is .Some(t) { Option.Some(t.entries.clone()) } else { Option.None } })
+    }
+
+    fn list_sessions(project_key: str) -> Vec<StoredSession> fails { SessionStore.Error } {
+        std.sync.Shared.with_mutex(kept, { mut k => KeptSessions.sessions(k, project_key) })
+    }
+
+    fn list_session_summaries(project_key: str) -> Vec<SessionSummary> fails { SessionStore.Error } {
+        std.sync.Shared.with_mutex(kept, { mut k => KeptSessions.summaries(k, project_key) })
+    }
+
+    fn delete(key: SessionKey) fails { SessionStore.Error } { std.sync.Shared.with_mutex(kept, { mut k => KeptSessions.delete(mut k, key) }) }
+
+    fn list_subkeys(key: SessionKey) -> Vec<str> fails { SessionStore.Error } { std.sync.Shared.with_mutex(kept, { mut k => KeptSessions.subpaths(k, key) }) }
+
+    fn entries(key: SessionKey) -> Vec<std.json.Value> {
+        std.sync.Shared.with_mutex(kept, { mut k => if k.transcripts.get_view(key) is .Some(t) { t.entries.clone() } else { [] } })
+    }
+
+    fn size() -> u64 { std.sync.Shared.with_mutex(kept, { mut k => k.summaries.len() }) }
+
+    fn clear() { std.sync.Shared.with_mutex(kept, { mut k => k = KeptSessions {} }) }
+}
+
+/// Looks into a `SessionStore.Memory`.
+pub shareable service SessionStore.MemoryControl {
+    /// The entries of a transcript, or none.
+    fn entries(key: SessionKey) -> Vec<std.json.Value>;
+    /// The number of sessions, not counting subagents.
+    fn size() -> u64;
+    fn clear();
+}
+
+priv struct KeptSessions {
+    transcripts: Map<SessionKey, KeptTranscript> = Map.new()
+    /// The summary of each main transcript.
+    summaries: Map<SessionKey, SessionSummary> = Map.new()
+    modified: i64 = 0
+}
+
+priv struct KeptTranscript { entries: Vec<std.json.Value>, modified: i64 }
+
+/// Two changes never get the same time, so the newest of two sessions is always known.
+priv fn KeptSessions.append(mut k: KeptSessions, key: SessionKey, entries: Vec<std.json.Value>, now: i64) {
+    k.modified = std.num.max(now, k.modified + 1)
+    let all = if k.transcripts.shift_remove(key) is .Some(old) { old.entries } else { [] }
+    all.append_cloned(entries)
+    k.transcripts.insert(key.clone(), KeptTranscript { entries: all, modified: k.modified })
+    if key.subpath.is_none() {
+        let folded = fold_session_summary(k.summaries.lookup(key), key, entries)
+        folded.modified = k.modified
+        k.summaries.insert(key.clone(), folded)
+    }
+}
+
+priv fn KeptSessions.sessions(k: KeptSessions, project_key: str) -> Vec<StoredSession> {
+    let out: Vec<StoredSession> = []
+    k.transcripts.for_each({ key, t => if key.project_key == project_key && key.subpath.is_none() { out.push(StoredSession { session_id: key.session_id.clone(), modified: t.modified }) } })
+    out
+}
+
+priv fn KeptSessions.summaries(k: KeptSessions, project_key: str) -> Vec<SessionSummary> {
+    let out: Vec<SessionSummary> = []
+    k.summaries.for_each({ key, s => if key.project_key == project_key { out.push(s.clone()) } })
+    out
+}
+
+priv fn KeptSessions.subpaths(k: KeptSessions, session: SessionKey) -> Vec<str> {
+    let out: Vec<str> = []
+    for key in k.transcripts.keys_view() {
+        if key.project_key == session.project_key && key.session_id == session.session_id && key.subpath is .Some(path) { out.push(path.clone()) }
+    }
+    out
+}
+
+priv fn KeptSessions.delete(mut k: KeptSessions, key: SessionKey) {
+    let _ = k.transcripts.shift_remove(key)
+    if key.subpath.is_some() { return }
+    let _ = k.summaries.shift_remove(key)
+    for path in KeptSessions.subpaths(k, key) { let _ = k.transcripts.shift_remove(SessionKey { project_key: key.project_key.clone(), session_id: key.session_id.clone(), subpath: .Some(path.clone()) }) }
+}
+
+priv fn wall_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+/// The key of the transcript file at `path`, or `.None` when it isn't one below `projects`.
+priv fn session_key_of(path: str, projects: str) -> Option<SessionKey> { session_key_in(std.path.host_flavor(), path, projects) }
+
+priv fn session_key_in(flavor: std.path.PathFlavor, path: str, projects: str) -> Option<SessionKey> {
+    if !std.path.is_under_in(flavor, path, projects) { return .None }
+    let parts: Vec<str> = [p.clone() for p in std.path.relative_in(flavor, projects, path).replace("\\", "/").split("/") if !p.is_empty() && p != "."]
+    if parts.len() == 2 && parts[1].ends_with(".jsonl") { return .Some(SessionKey { project_key: parts[0].clone(), session_id: without_jsonl(parts[1]) }) }
+    if parts.len() < 4 { return .None }
+    let subpath = std.text.join(parts.slice(2, parts.len()), "/")
+    .Some(SessionKey { project_key: parts[0].clone(), session_id: parts[1].clone(), subpath: .Some(if subpath.ends_with(".jsonl") { without_jsonl(subpath) } else { subpath }) })
+}
+
+/// Refuses options that can't work together with a store, before the CLI is started.
+priv fn check_store_options(options: Options) needs { SessionStore, std.sys.Fs } fails { Error } {
+    if !options.session_store { return }
+    // With a session to resume the store is never asked which one is the newest.
+    if options.continue_conversation && options.resume.is_none() {
+        let listed = try SessionStore.list_sessions(project_key(options.cwd))
+        if listed is .Err(e) && e is .NotSupported { fail .Invalid { message: "continue_conversation with session_store requires the store to implement list_sessions()" } }
+    }
+    if options.enable_file_checkpointing { fail .Invalid { message: "session_store cannot be combined with enable_file_checkpointing (checkpoints are local-disk only and would diverge from the mirrored transcript)" } }
+}

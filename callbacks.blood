@@ -1,0 +1,41 @@
+namespace claude_agents
+
+/// Why a callback could not answer. The CLI is told `message`.
+@derive(Eq, Show)
+pub struct CallbackError { pub message: str }
+
+/// The caller's side of a session: everything the CLI can ask back.
+///
+/// Upstream keeps these as functions inside the options. A Blood closure can't be stored in a
+/// field, so here they are one service: write a layer with the operations you need and `provide`
+/// it around the session. `Options` says which of them the CLI may use, and names hooks and tools as
+/// data.
+///
+/// The CLI can ask several things at once. Each call runs in its own task, so a layer keeps shared
+/// state in `Shared<Mutex<T>>`. When the CLI withdraws a request, the task's scope is cancelled:
+/// sleeps end with `Cancelled` and `std.tasks.scope_cancelled()` turns true.
+pub shareable service Callbacks default Callbacks.Silent {
+    /// Decides a tool call that would otherwise prompt. Used when `Options.can_use_tool` is on.
+    fn can_use_tool(_tool: str, _input: std.json.Value, _context: ToolPermissionContext) -> PermissionResult fails { CallbackError } {
+        fail CallbackError { message: "canUseTool callback is not provided" }
+    }
+    /// Runs the hook a `HookMatcher` in `Options.hooks` names.
+    fn hook(name: str, _input: HookInput, _tool_use_id: Option<str>) -> HookOutput fails { CallbackError } {
+        fail CallbackError { message: "No hook callback found for name: $name" }
+    }
+    /// Runs a tool of an in-process MCP server from `Options.mcp_servers`.
+    fn call_tool(_server: str, tool: str, _arguments: std.json.Value) -> ToolOutput fails { CallbackError } {
+        fail CallbackError { message: "Tool '$tool' not found" }
+    }
+    /// Answers a JSON-RPC message for an in-process MCP server the caller runs itself, configured
+    /// with `McpServerConfig.Custom`. Notifications are answered with `.None`.
+    fn mcp_message(server: str, _message: std.json.Value) -> Option<std.json.Value> fails { CallbackError } {
+        fail CallbackError { message: "SDK MCP server '$server' is not running" }
+    }
+    /// One line of the CLI's standard error. Used when `Options.stderr` is on, on the session's own
+    /// thread.
+    fn stderr(_line: str) {}
+}
+
+/// Answers nothing: for sessions without callbacks.
+pub layer Callbacks.Silent: Callbacks {}

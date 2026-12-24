@@ -1,0 +1,243 @@
+namespace claude_agents
+
+/// The git worktrees of a repository. Sessions of one repository are found from any of them.
+pub shareable service Worktrees default Worktrees.Git {
+    /// The folders of all worktrees of the repository that holds `folder`, or none.
+    fn list(folder: str) -> Vec<str>;
+}
+
+pub layer Worktrees.Git: Worktrees needs { std.sys.Process } {
+    fn list(folder: str) -> Vec<str> {
+        let command = std.sys.command("git")
+        for word in ["worktree", "list", "--porcelain"] { std.sys.arg(mut command, word) }
+        command.cwd = folder.clone()
+        command.timeout_ns = 5_000_000_000
+        let ran = try std.sys.run_bytes(command, 0)
+        match ran {
+            .Ok(done) => if done.spawn.is_none() && exit_number(done.status) == 0 { worktree_paths(std.text.from_utf8_lossy(done.stdout)) } else { [] },
+            .Err(_) => [],
+        }
+    }
+}
+
+/// No worktrees: every folder stands for itself.
+pub layer Worktrees.Off: Worktrees {
+    fn list(_folder: str) -> Vec<str> { [] }
+}
+
+priv fn worktree_paths(listing: str) -> Vec<str> { [normalize(line[9..line.len()].clone(), .Composed) for line in listing.split("\n") if line.starts_with("worktree ")] }
+
+/// The longest folder name Claude Code makes from a path. A longer path is cut, and gets a hash.
+priv const LONGEST_KEY: u64 = 200
+
+priv fn is_uuid(text: str) -> bool {
+    if text.len() != 36 { return false }
+    for i in 0..36 {
+        let b = text.byte(i)
+        let dash = i == 8 || i == 13 || i == 18 || i == 23
+        if dash != (b == '-') || (!dash && !is_hex_digit(b)) { return false }
+    }
+    true
+}
+
+priv fn is_hex_digit(b: u8) -> bool { (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') }
+
+/// The 32-bit hash JavaScript programs use for strings, in base 36.
+priv fn path_hash(text: str) -> str {
+    let hash: i64 = 0
+    for c in text.chars() { hash = (hash * 31 + c.to_i64()) & 0xFFFF_FFFF }
+    let left = if hash >= 0x8000_0000 { 0x1_0000_0000 - hash } else { hash }
+    if left == 0 { return "0" }
+    let digits: Vec<u8> = []
+    while left > 0 {
+        let digit = (left % 36).to_u8()
+        digits.push(if digit < 10 { '0' + digit } else { 'a' + digit - 10 })
+        left = left / 36
+    }
+    digits.reverse()
+    std.text.from_utf8_lossy(digits)
+}
+
+priv fn with_dashes(path: str) -> str {
+    let out = ""
+    for c in path.chars() {
+        let plain = c < 128 && is_letter_or_digit(c.to_u8())
+        out.push_char(if plain { std.text.Char(c) } else { '-' })
+    }
+    out
+}
+
+priv fn is_letter_or_digit(b: u8) -> bool { (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
+/// The folder name Claude Code gives the sessions of `path`.
+priv fn project_key_of(path: str) -> str {
+    let name = with_dashes(path)
+    if name.len() <= LONGEST_KEY { name } else { "${name[0..LONGEST_KEY]}-${path_hash(path)}" }
+}
+
+/// The key under which a store keeps the sessions of `directory`, by default the working directory.
+/// It is the name of the folder Claude Code uses for them.
+pub fn project_key(directory: Option<str> = .None) -> str needs { std.sys.Fs } { project_key_of(canonical_path(directory ?? ".")) }
+
+/// The real path of `path`, with accents spelled the way Claude Code spells them.
+priv fn canonical_path(path: str) -> str needs { std.sys.Fs } { normalize(resolved(path), .Composed) }
+
+/// The folder Claude Code keeps its files in.
+priv fn config_dir(environment: Map<str, str>) -> str {
+    let chosen = environment.lookup("CLAUDE_CONFIG_DIR") ?? ""
+    normalize(if chosen.is_empty() { std.path.join(home_dir(Options {}, environment, std.path.host_flavor()), ".claude") } else { chosen }, .Composed)
+}
+
+priv fn projects_dir(environment: Map<str, str>) -> str { std.path.join(config_dir(environment), "projects") }
+
+/// A file name as the file system compares it.
+priv fn folded_name(name: str) -> str { if std.path.host_flavor() is .Windows { lowered(name) } else { name.clone() } }
+
+priv fn is_folder(path: str) -> bool needs { std.sys.Fs } {
+    let found = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    if found is .Ok(st) { st.kind is .Dir } else { false }
+}
+
+/// The names in a folder in order, or none when it can't be read.
+priv fn names_in(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let listed = try std.sys.Fs.list(folder)
+    if listed is .Ok(entries) {
+        let names: Vec<str> = [e.name.clone() for e in entries]
+        names.sort()
+        names
+    } else { [] }
+}
+
+/// The folder with the sessions of `path`. The CLI may end the cut name of a long path in another
+/// hash, so such a folder counts only when one of its sessions ran in `path`.
+priv fn find_project_dir(projects: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    let key = project_key_of(path)
+    let exact = std.path.join(projects, key)
+    if is_folder(exact) { return .Some(exact) }
+    if key.len() <= LONGEST_KEY { return .None }
+    let prefix = folded_name("${key[0..LONGEST_KEY]}-")
+    for name in names_in(projects) {
+        let folder = std.path.join(projects, name)
+        if folded_name(name).starts_with(prefix) && has_session_of(folder, path) { return .Some(folder) }
+    }
+    .None
+}
+
+priv fn has_session_of(folder: str, path: str) -> bool needs { std.sys.Fs } {
+    let wanted = folded_name(with_dashes(path))
+    for name in names_in(folder) {
+        let file = std.path.join(folder, name)
+        if !name.ends_with(".jsonl") || !is_file(file) { continue }
+        if session_cwd(file) is .Some(cwd) && !cwd.is_empty() && folded_name(with_dashes(normalize(cwd, .Composed))) == wanted { return true }
+    }
+    false
+}
+
+/// The project a transcript says it belongs to: the last move, or else the first working directory.
+priv fn session_cwd(file: str) -> Option<str> needs { std.sys.Fs } {
+    let ends = read_ends(file)?
+    let lines = ends.tail.split("\n")
+    for i in 0..lines.len() {
+        let line = lines[lines.len() - 1 - i]
+        if !line.contains("\"relocatedCwd\"") { continue }
+        let entry = json_object_in(line)
+        if json_str_field(entry, "type") == .Some("relocated") && json_str_field(entry, "relocatedCwd") is .Some(cwd) { return .Some(cwd.clone()) }
+    }
+    first_cwd(file) ?? .None
+}
+
+/// The first `cwd` in a file, which is read only that far.
+priv fn first_cwd(file: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(file, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let framer = LineFramer.new()
+    let at: u64 = 0
+    loop {
+        let read = std.sys.Fs.read_at(fd, at, END_LENGTH, mut framer.pending)?
+        at += read
+        while LineFramer.next_line(mut framer) is .Some(line) {
+            if cwd_in(line) is .Some(cwd) { return .Some(cwd.clone()) }
+        }
+        if read == 0 { return cwd_in(LineFramer.take_rest(mut framer)) }
+    }
+}
+
+priv fn cwd_in(line: std.bytes.Bytes) -> Option<str> {
+    let text = std.text.from_utf8_lossy(line)
+    if text.contains("\"cwd\"") { json_str_field(json_object_in(text), "cwd") } else { .None }
+}
+
+/// The object a line holds, or an empty one.
+priv fn json_object_in(line: str) -> std.json.Value {
+    let parsed = try std.json.Value.parse(line)
+    if parsed is .Ok(v) && v.is_object() { v.clone() } else { json_empty_object() }
+}
+
+/// Calls `look` with the folder of each project that may hold a session, and with the path the
+/// project stands for when it is known, until one answers. With a directory these are its own folder
+/// and those of the repository's other worktrees, and otherwise all of them.
+priv fn in_projects<R>(directory: Option<str>, look: |str, Option<str>| -> Option<R> from { look } fails E) -> Option<R> needs { std.sys.Fs, std.sys.Env, Worktrees } fails { E } {
+    let projects = projects_dir(current_environment())
+    let wanted = directory ?? ""
+    if wanted.is_empty() {
+        for name in names_in(projects) {
+            let folder = std.path.join(projects, name)
+            if is_folder(folder) && look(folder, .None)? is .Some(found) { return .Some(move found) }
+        }
+        return .None
+    }
+    let own = canonical_path(wanted)
+    if find_project_dir(projects, own) is .Some(folder) && look(folder, .Some(own.clone()))? is .Some(found) { return .Some(move found) }
+    for other in Worktrees.list(own) {
+        if other == own { continue }
+        if find_project_dir(projects, other) is .Some(folder) && look(folder, .Some(other.clone()))? is .Some(found) { return .Some(move found) }
+    }
+    .None
+}
+
+/// The transcript of a session, unless it is empty or missing.
+priv fn find_session_file(session_id: str, directory: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Env, Worktrees } {
+    in_projects(directory) { folder, _ =>
+        let file = std.path.join(folder, "$session_id.jsonl")
+        let found = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(file))
+        if found is .Ok(st) && st.len > 0 { Option.Some(file) } else { Option.None }
+    }
+}
+
+/// How much of each end of a transcript a listing reads, in bytes.
+priv const END_LENGTH: u64 = 65_536
+
+/// Both ends of a transcript, which hold all a listing shows. Of a short one both are the whole.
+priv struct TranscriptEnds { modified: i64, size: u64, head: str, tail: str }
+
+priv fn read_ends(file: str) -> Option<TranscriptEnds> needs { std.sys.Fs } { read_ends_of(file) ?? .None }
+
+priv fn read_ends_of(file: str) -> Option<TranscriptEnds> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(file, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd)?
+    let head = std.bytes.Bytes.new()
+    if std.sys.Fs.read_at(fd, 0, END_LENGTH, mut head)? == 0 { return .None }
+    let tail = std.bytes.Bytes.new()
+    if stat.len > END_LENGTH { let _ = std.sys.Fs.read_at(fd, stat.len - END_LENGTH, END_LENGTH, mut tail)? }
+    let start = std.text.from_utf8_lossy(head)
+    .Some(TranscriptEnds {
+        modified: stat.modified.ns / 1_000_000,
+        size: stat.len,
+        tail: if tail.is_empty() { start.clone() } else { std.text.from_utf8_lossy(tail) },
+        head: start,
+    })
+}
+
+/// The ends of a transcript in memory.
+priv fn ends_of(jsonl: str, modified: i64) -> TranscriptEnds {
+    let size = jsonl.len()
+    let bytes = std.bytes.of_str(jsonl)
+    let end = std.num.min(size, END_LENGTH)
+    TranscriptEnds {
+        modified,
+        size,
+        head: std.text.from_utf8_lossy(bytes.view_range(0, end)),
+        tail: std.text.from_utf8_lossy(bytes.view_range(size - end, size)),
+    }
+}

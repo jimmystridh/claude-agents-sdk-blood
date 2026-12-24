@@ -1,0 +1,144 @@
+namespace claude_agents
+
+/// Lines of a transcript that the CLI wrote, on their way to the store.
+priv struct MirrorFrame { path: str, entries: Vec<std.json.Value> }
+
+/// Frames that wait to go to the store.
+priv struct MirrorQueue {
+    /// With more entries or bytes than these the frames don't wait for the end of the turn.
+    most_entries: u64
+    most_bytes: u64
+    frames: Vec<MirrorFrame> = []
+    entries: u64 = 0
+    bytes: u64 = 0
+    /// Frames that came back unwritten, which are older than the others.
+    returned: Vec<MirrorFrame> = []
+}
+
+pub fn MirrorQueue.new(flush: StoreFlush) -> MirrorQueue {
+    match flush {
+        .Batched => MirrorQueue { most_entries: LARGEST_BATCH, most_bytes: LARGEST_BATCH_BYTES },
+        .Eager => MirrorQueue { most_entries: 0, most_bytes: 0 },
+    }
+}
+
+/// Adds a frame, and tells whether the queue is too full to wait.
+pub fn MirrorQueue.add(mut q: MirrorQueue, path: str, entries: Vec<std.json.Value>) -> bool {
+    q.entries += entries.len()
+    for e in entries { q.bytes += e.encode().len() }
+    q.frames.push(MirrorFrame { path: path.clone(), entries: entries.clone() })
+    q.entries > q.most_entries || q.bytes > q.most_bytes
+}
+
+pub fn MirrorQueue.take(mut q: MirrorQueue) -> Vec<MirrorFrame> {
+    q.entries = 0
+    q.bytes = 0
+    let all = std.mem.take(mut q.returned)
+    all.append_cloned(std.mem.take(mut q.frames))
+    all
+}
+
+/// The client's side of the copy.
+priv struct Mirror {
+    /// Without a store the CLI's frames are dropped.
+    on: bool
+    /// The folder the CLI writes its transcripts in, which names a file's session.
+    projects: str
+    queue: MirrorQueue
+    /// Batches that are still being written.
+    outstanding: u64 = 0
+}
+
+/// The folder that a CLI with these options keeps transcripts in.
+priv fn mirrored_projects(options: Options, environment: Map<str, str>) -> str {
+    let chosen = options.env.lookup("CLAUDE_CONFIG_DIR") ?? ""
+    if chosen.is_empty() { return projects_dir(environment) }
+    let own: Map<str, str> = Map.new()
+    own.insert("CLAUDE_CONFIG_DIR", chosen)
+    projects_dir(own)
+}
+
+priv struct MirrorBatch { projects: str, frames: Vec<MirrorFrame> }
+
+priv struct MirrorReport {
+    /// A `mirror_error` message for each transcript that the store didn't take.
+    problems: Vec<std.json.Value> = []
+    /// What was left when the task was cancelled.
+    unwritten: Vec<MirrorFrame> = []
+}
+
+/// How long one `append` may take. One that takes longer isn't tried again, since it may still land.
+priv const APPEND_TIMEOUT_MS: u64 = 60_000
+/// The waits before the second and the third attempt.
+priv const APPEND_WAITS_MS: [u64; 2] = [200, 800]
+
+/// Writes a batch, with one `append` for each transcript. A failure is reported and never ends the
+/// session: the transcript on disk is safe.
+priv fn write_batch(batch: MirrorBatch, timeout_ms: u64 = APPEND_TIMEOUT_MS) -> MirrorReport needs { SessionStore, std.Log, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let report = MirrorReport {}
+    for frame in by_path(batch.frames) {
+        if frame.entries.is_empty() { continue }
+        let .Some(key) = session_key_of(frame.path, batch.projects) else {
+            std.Log.warn("[SessionStore] dropping mirror frame: filePath ${frame.path} is not under ${batch.projects} -- the CLI's CLAUDE_CONFIG_DIR likely differs from this program's (custom env / container?)")
+            continue
+        }
+        match append_with_retries(key, frame, timeout_ms) {
+            .Written => {},
+            .Interrupted => report.unwritten.push(frame.clone()),
+            .Failed(why) => {
+                std.Log.error("The session store did not take ${frame.path}: $why")
+                report.problems.push(mirror_error(key, why))
+            },
+        }
+    }
+    report
+}
+
+/// The entries of each file together, in the order the files first came.
+priv fn by_path(frames: Vec<MirrorFrame>) -> Vec<MirrorFrame> {
+    let places: Map<str, u64> = Map.new()
+    let out: Vec<MirrorFrame> = []
+    for f in frames {
+        if places.lookup(f.path) is .Some(i) {
+            out[i].entries.append_cloned(f.entries)
+        } else {
+            places.insert(f.path.clone(), out.len())
+            out.push(f.clone())
+        }
+    }
+    out
+}
+
+priv enum Appending { Written, Interrupted, Failed(str) }
+
+priv fn append_with_retries(key: SessionKey, frame: MirrorFrame, timeout_ms: u64) -> Appending needs { SessionStore, std.Log, std.sys.Clock, std.tasks.Tasks } {
+    let why = ""
+    for attempt in 0..=APPEND_WAITS_MS.len() {
+        if attempt > 0 { std.sys.Clock.sleep(std.time.millis(APPEND_WAITS_MS[attempt - 1].to_i64())) }
+        if std.tasks.scope_cancelled() { return .Interrupted }
+        let appended = try append_within(key, frame.entries, timeout_ms)
+        match appended {
+            .Ok(.Ok(_)) => return .Written,
+            .Ok(.Err(e)) => { why = e.text() },
+            .Err(_) => return if std.tasks.scope_cancelled() { .Interrupted } else { .Failed("append timed out after $timeout_ms ms") },
+        }
+        std.Log.debug("Attempt ${attempt + 1} to append ${frame.path} to the session store failed: $why")
+    }
+    if std.tasks.scope_cancelled() { .Interrupted } else { .Failed(why) }
+}
+
+priv fn append_within(key: SessionKey, entries: Vec<std.json.Value>, timeout_ms: u64) -> Result<(), SessionStore.Error> needs { SessionStore, std.tasks.Tasks } fails { std.tasks.Timeout } {
+    with_timeout(std.time.millis(timeout_ms.to_i64())) { try SessionStore.append(key, entries) }
+}
+
+/// The message that tells the caller what the store is missing.
+priv fn mirror_error(key: SessionKey, why: str) -> std.json.Value needs { std.sys.Random } {
+    let out = std.json.object()
+    out.push("type", json_str("system"))
+    out.push("subtype", json_str("mirror_error"))
+    out.push("error", json_str(why))
+    out.push("key", key.to_json())
+    out.push("uuid", json_str(new_uuid() ?? ""))
+    out.push("session_id", json_str(key.session_id))
+    out.finish()
+}

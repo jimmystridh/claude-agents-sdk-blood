@@ -1,0 +1,255 @@
+namespace claude_agents
+
+/// How tool calls are approved.
+@derive(Copy, Eq, Show)
+pub enum PermissionMode {
+    /// Prompts for dangerous operations.
+    Default
+    /// Accepts file edits.
+    AcceptEdits
+    /// Plans without running tools.
+    Plan
+    /// Skips every permission check.
+    BypassPermissions
+    /// Denies what isn't approved beforehand.
+    DontAsk
+    /// A classifier decides.
+    Auto
+}
+
+pub fn PermissionMode.as_str(mode: PermissionMode) -> str {
+    match mode {
+        .Default => "default",
+        .AcceptEdits => "acceptEdits",
+        .Plan => "plan",
+        .BypassPermissions => "bypassPermissions",
+        .DontAsk => "dontAsk",
+        .Auto => "auto",
+    }
+}
+
+pub fn PermissionMode.from_name(name: str) -> Option<PermissionMode> {
+    match name {
+        "default" => .Some(.Default),
+        "acceptEdits" => .Some(.AcceptEdits),
+        "plan" => .Some(.Plan),
+        "bypassPermissions" => .Some(.BypassPermissions),
+        "dontAsk" => .Some(.DontAsk),
+        "auto" => .Some(.Auto),
+        _ => .None,
+    }
+}
+
+/// One permission rule. Without `rule_content` it covers every use of the tool; with it, only what
+/// matches, such as `npm test` for Bash.
+@derive(Eq, Show)
+pub struct PermissionRule {
+    pub tool_name: str
+    pub rule_content: Option<str> = .None
+}
+
+/// A change to the permission settings. The fields are text so a suggestion from a newer CLI can be
+/// handed back as it came.
+@derive(Eq, Show)
+pub struct PermissionUpdate {
+    /// `addRules`, `replaceRules`, `removeRules`, `setMode`, `addDirectories` or `removeDirectories`.
+    pub kind: str
+    pub rules: Option<Vec<PermissionRule>> = .None
+    /// `allow`, `deny` or `ask`.
+    pub behavior: Option<str> = .None
+    pub mode: Option<str> = .None
+    pub directories: Option<Vec<str>> = .None
+    /// `session`, `localSettings`, `projectSettings` or `userSettings`; `session` when left out.
+    pub destination: Option<str> = .None
+}
+
+/// The update as the CLI wants it. Claude Code ignores every update of a response in which one
+/// lacks a field its kind needs, so that fails here instead.
+pub fn PermissionUpdate.to_json(u: PermissionUpdate) -> std.json.Value fails { Error } {
+    let out = std.json.object()
+    out.push("type", json_str(u.kind))
+    out.push("destination", json_str(u.destination ?? "session"))
+    match u.kind {
+        "addRules" | "replaceRules" | "removeRules" => {
+            let .Some(rules) = u.rules.clone() else {
+                fail .Invalid { message: "PermissionUpdate(type='${u.kind}') has no rules. Set rules to a list of PermissionRule." }
+            }
+            let .Some(behavior) = u.behavior.clone() else {
+                fail .Invalid { message: "PermissionUpdate(type='${u.kind}') has no behavior. Set behavior to 'allow', 'deny' or 'ask'." }
+            }
+            let wire: Vec<std.json.Value> = [rule_to_json(r) for r in rules]
+            out.push("rules", json_list(wire))
+            out.push("behavior", json_str(behavior))
+        },
+        "setMode" => {
+            let .Some(mode) = u.mode.clone() else {
+                fail .Invalid { message: "PermissionUpdate(type='setMode') has no mode. Set mode to a permission mode such as 'acceptEdits'." }
+            }
+            out.push("mode", json_str(mode))
+        },
+        "addDirectories" | "removeDirectories" => {
+            let .Some(directories) = u.directories.clone() else {
+                fail .Invalid { message: "PermissionUpdate(type='${u.kind}') has no directories. Set directories to a list of paths." }
+            }
+            out.push("directories", json_strs(directories))
+        },
+        _ => fail .Invalid {
+            message: "PermissionUpdate has type '${u.kind}', which this version of the SDK cannot send. Use one of addRules, replaceRules, removeRules, setMode, addDirectories or removeDirectories, or upgrade the SDK if this update came from Claude Code.",
+        },
+    }
+    out.finish()
+}
+
+priv fn rule_to_json(rule: PermissionRule) -> std.json.Value {
+    let out = std.json.object()
+    out.push("toolName", json_str(rule.tool_name))
+    push_str_if(mut out, "ruleContent", rule.rule_content)
+    out.finish()
+}
+
+/// Reads an update the CLI suggested: the inverse of `PermissionUpdate.to_json`.
+pub fn PermissionUpdate.from_json(v: std.json.Value) -> PermissionUpdate {
+    let rules: Option<Vec<PermissionRule>> = .None
+    if json_field(v, "rules") is .Some(items) {
+        rules = .Some([PermissionRule {
+            tool_name: json_str_field(r, "toolName") ?? "",
+            rule_content: json_str_field(r, "ruleContent"),
+        } for r in json_items(items)])
+    }
+    PermissionUpdate {
+        kind: json_str_field(v, "type") ?? "",
+        rules,
+        behavior: json_str_field(v, "behavior"),
+        mode: json_str_field(v, "mode"),
+        directories: json_strs_field(v, "directories"),
+        destination: json_str_field(v, "destination"),
+    }
+}
+
+/// What the CLI knows about the tool call it asks about.
+@derive(Eq, Show)
+pub struct ToolPermissionContext {
+    /// Updates the CLI suggests to stop asking.
+    pub suggestions: Vec<PermissionUpdate> = []
+    /// Tells the calls of one assistant message apart. The CLI always sends it.
+    pub tool_use_id: Option<str> = .None
+    /// The subagent that wants the call, if any.
+    pub agent_id: Option<str> = .None
+    /// The path that caused the request, such as one outside the allowed directories.
+    pub blocked_path: Option<str> = .None
+    pub decision_reason: Option<str> = .None
+    /// The whole prompt sentence, such as "Claude wants to read foo.txt".
+    pub title: Option<str> = .None
+    /// A short noun phrase for a button, such as "Read file".
+    pub display_name: Option<str> = .None
+    pub description: Option<str> = .None
+    /// Auto mode's safety check did not run for this call, so show it to a person. An allow then
+    /// covers this call only.
+    pub auto_mode_unchecked: bool = false
+}
+
+/// The answer to a permission request.
+@derive(Eq)
+pub enum PermissionResult {
+    /// Runs the call, with other input or lasting permission updates if given. When one of the
+    /// updates can't be sent, none are, a warning is logged and the call is still allowed.
+    Allow { updated_input: Option<std.json.Value> = .None, updated_permissions: Option<Vec<PermissionUpdate>> = .None }
+    /// Refuses the call. A blank `message` becomes a sentence naming the tool.
+    Deny { message: str = "", interrupt: bool = false }
+}
+
+pub fn PermissionResult.allow() -> PermissionResult { .Allow { updated_input: .None, updated_permissions: .None } }
+
+pub fn PermissionResult.deny(message: str) -> PermissionResult { .Deny { message: message.clone(), interrupt: false } }
+
+/// Checks `can_use_tool` against the other options, warns when some calls will never reach it, and
+/// routes the CLI's permission prompts to it.
+priv fn configure_can_use_tool(options: Options) -> Options needs { std.Log } fails { Error } {
+    if !options.can_use_tool { return options.clone() }
+    if options.permission_prompt_tool_name is .Some(name) && !name.is_empty() {
+        fail .Invalid { message: "can_use_tool callback cannot be used with permission_prompt_tool_name. Please use one or the other." }
+    }
+    if can_use_tool_shadowed(options) is .Some(warning) { std.Log.warn(warning) }
+    Options { permission_prompt_tool_name: .Some("stdio"), ..options.clone() }
+}
+
+/// The tool an `allowed_tools` entry allows outright: `Read`, `Read()` and `Read(*)` do, and
+/// `Bash(ls:*)` does not. Malformed entries match nothing in the CLI either.
+priv fn whole_tool_allowed(entry: str) -> Option<str> {
+    if entry.trim().is_empty() { return .None }
+    let open = entry.find("(") ?? { return .Some(entry.clone()) }
+    if open == 0 || !entry.ends_with(")") { return .None }
+    let inside = entry[open + 1..entry.len() - 1]
+    if inside == "" || inside == "*" { .Some(entry[0..open].clone()) } else { .None }
+}
+
+/// The warning for options under which some calls are approved before `can_use_tool` is asked.
+priv fn can_use_tool_shadowed(options: Options) -> Option<str> {
+    if !options.can_use_tool { return .None }
+    if options.permission_mode is .Some(.BypassPermissions) {
+        return .Some("can_use_tool will not be invoked: permission_mode 'bypassPermissions' auto-approves every tool call (except explicit deny rules) before the callback is consulted. To gate every tool call, use a PreToolUse hook instead.")
+    }
+    let shadowed: Vec<str> = []
+    for entry in options.allowed_tools {
+        if whole_tool_allowed(entry) is .Some(tool) && !shadowed.contains(tool) { shadowed.push(tool.clone()) }
+    }
+    if options.skills is .Some(.All) && !options.allowed_tools.contains("Skill") && !shadowed.contains("Skill") { shadowed.push("Skill") }
+    if shadowed.is_empty() { return .None }
+    .Some("can_use_tool will not be invoked for: ${std.text.join(shadowed, ", ")}. An allowed_tools entry that allows a whole tool auto-approves it before the callback is consulted. To gate every tool call, use a PreToolUse hook; or narrow the entry so calls fall through to can_use_tool. Allow rules from settings files can also shadow the callback but are not visible here.")
+}
+
+/// Asks `Callbacks.can_use_tool` about a call and returns the reply for the CLI.
+priv fn answer_permission_request(request: std.json.Value) -> std.json.Value needs { Callbacks, std.Log } fails { CallbackError } {
+    let tool = json_str_field(request, "tool_name") ?? ""
+    let input = json_field(request, "input") ?? json_empty_object()
+    let suggestions = json_items(json_field(request, "permission_suggestions") ?? .Null)
+    let context = ToolPermissionContext {
+        suggestions: [PermissionUpdate.from_json(s) for s in suggestions],
+        tool_use_id: json_str_field(request, "tool_use_id"),
+        agent_id: json_str_field(request, "agent_id"),
+        blocked_path: json_str_field(request, "blocked_path"),
+        decision_reason: json_str_field(request, "decision_reason"),
+        title: json_str_field(request, "title"),
+        display_name: json_str_field(request, "display_name"),
+        description: json_str_field(request, "description"),
+        auto_mode_unchecked: json_bool_field(request, "auto_mode_unchecked") ?? false,
+    }
+    permission_reply(tool, input, Callbacks.can_use_tool(tool, input, context)?)
+}
+
+priv fn permission_reply(tool: str, input: std.json.Value, answer: PermissionResult) -> std.json.Value needs { std.Log } {
+    let out = std.json.object()
+    match answer {
+        .Allow { updated_input, updated_permissions } => {
+            out.push("behavior", json_str("allow"))
+            out.push("updatedInput", updated_input.clone() ?? input.clone())
+            if updated_permissions is .Some(updates) {
+                push_value_if(mut out, "updatedPermissions", permission_updates_to_json(updates))
+            }
+        },
+        .Deny { message, interrupt } => {
+            out.push("behavior", json_str("deny"))
+            // Claude Code can put this text in an error tool result, and the API refuses an empty one.
+            out.push("message", json_str(if message.trim().is_empty() { "Permission to use $tool has been denied." } else { message.clone() }))
+            if interrupt { out.push("interrupt", json_bool(true)) }
+        },
+    }
+    out.finish()
+}
+
+/// All of the updates or none: the one that can't be sent may be a restriction the others were
+/// meant to come with.
+priv fn permission_updates_to_json(updates: Vec<PermissionUpdate>) -> Option<std.json.Value> needs { std.Log } {
+    let out: Vec<std.json.Value> = []
+    for i in 0..updates.len() {
+        let one = try updates[i].to_json()
+        match one {
+            .Ok(v) => out.push(v.clone()),
+            .Err(e) => {
+                std.Log.warn("The can_use_tool callback allowed the tool call, but none of its permission updates were applied, because updated_permissions[$i] cannot be sent: ${e.text()}")
+                return .None
+            },
+        }
+    }
+    .Some(json_list(out))
+}

@@ -1,0 +1,136 @@
+namespace claude_agents
+
+test "session_store_conformance: test_conformance" { for contract in StoreContract.all() { provide { Isolated, SessionStore.Memory } { contract.check()? } } }
+
+test "session_store_conformance: test_skip_optional_suppresses_contracts" {
+    // The second store has these operations, but they don't work.
+    let skipped: Vec<StoreContract.Optional> = [.ListSessions, .ListSessionSummaries, .Delete, .ListSubkeys]
+    for contract in StoreContract.all() {
+        provide { MinimalStore } { contract.check(skipped)? }
+        provide { HalfStore } { contract.check(skipped)? }
+    }
+}
+
+test "session_store_conformance: test_auto_skips_unimplemented_optionals" { for contract in StoreContract.all() { provide { MinimalStore } { contract.check()? } } }
+
+/// A store whose optional operations always give nothing.
+priv layer HalfStore: SessionStore {
+    let kept: std.sync.Shared<std.sync.Mutex<KeptSessions>> = std.sync.Shared.new_mutex<KeptSessions>(KeptSessions {})
+    fn append(key: SessionKey, entries: Vec<std.json.Value>) fails { SessionStore.Error } { std.sync.Shared.with_mutex(kept, { mut k => keep_entries(mut k, key, entries) }) }
+    fn load(key: SessionKey) -> Option<Vec<std.json.Value>> fails { SessionStore.Error } {
+        std.sync.Shared.with_mutex(kept, { mut k => if k.transcripts.get_view(key) is .Some(t) { Option.Some(t.entries.clone()) } else { Option.None } })
+    }
+    fn list_sessions(_project_key: str) -> Vec<StoredSession> fails { SessionStore.Error } { [] }
+    fn list_session_summaries(_project_key: str) -> Vec<SessionSummary> fails { SessionStore.Error } { [] }
+    fn delete(_key: SessionKey) fails { SessionStore.Error } {}
+    fn list_subkeys(_key: SessionKey) -> Vec<str> fails { SessionStore.Error } { [] }
+}
+
+test "a contract says what a store does wrong" {
+    let broken: Vec<StoreContract> = []
+    for contract in StoreContract.all() { provide { HalfStore } { if (try contract.check()) is .Err(e) && e.contract == contract && !e.message.is_empty() { broken.push(contract) } } }
+    assert broken == [.ProjectsAreApart, .ListsSessions, .ListsNoSubpathsAsSessions, .DeletesSessions, .DeletesSubpathsWithTheirSession, .DeletesSubpathsAlone, .ListsSubpaths, .KeepsSummaries]
+}
+
+priv const PLAIN_KEY: SessionKey = SessionKey { project_key: "proj", session_id: "sess", subpath: .None }
+
+priv fn numbered(numbers: Vec<i64>) -> Vec<std.json.Value> { [contract_entry("e", n) for n in numbers] }
+
+test "session_store_conformance: test_get_entries_helper" {
+    provide { IsolatedStore } {
+        assert SessionStore.MemoryControl.entries(PLAIN_KEY).is_empty()
+        SessionStore.append(PLAIN_KEY, numbered([1, 2]))?
+        let entries = SessionStore.MemoryControl.entries(PLAIN_KEY)
+        assert entries == numbered([1, 2])
+        entries.push(.Null)
+        assert SessionStore.MemoryControl.entries(PLAIN_KEY) == numbered([1, 2])
+    }
+}
+
+test "session_store_conformance: test_size_helper_counts_main_transcripts_only" {
+    provide { IsolatedStore } {
+        assert SessionStore.MemoryControl.size() == 0
+        for (session, subpath) in [("a", ""), ("b", ""), ("a", "sub/x")] { SessionStore.append(SessionKey { project_key: "p", session_id: session.clone(), subpath: first_said([.Some(subpath.clone())]) }, numbered([1]))? }
+        assert SessionStore.MemoryControl.size() == 2
+    }
+}
+
+test "session_store_conformance: test_clear_helper" {
+    provide { IsolatedStore } {
+        SessionStore.append(PLAIN_KEY, numbered([1]))?
+        SessionStore.append(subagent_of(PLAIN_KEY, "x"), numbered([1]))?
+        SessionStore.MemoryControl.clear()
+        assert SessionStore.MemoryControl.size() == 0
+        assert SessionStore.load(PLAIN_KEY)?.is_none()
+        assert SessionStore.list_sessions("proj")?.is_empty()
+    }
+}
+
+test "session_store_conformance: test_load_returns_copy" {
+    provide { IsolatedStore } {
+        SessionStore.append(PLAIN_KEY, numbered([1]))?
+        let loaded = SessionStore.load(PLAIN_KEY)? ?? []
+        loaded.push(.Null)
+        assert SessionStore.load(PLAIN_KEY)? == .Some(numbered([1]))
+    }
+}
+
+test "session_store_conformance: test_no_store_is_always_valid" { provide { IsolatedStore } { check_store_options(Options { continue_conversation: true, enable_file_checkpointing: true })? } }
+
+test "session_store_conformance: test_valid_store_passes" { provide { IsolatedStore } { check_store_options(Options { session_store: true })? } }
+
+test "session_store_conformance: test_continue_conversation_requires_list_sessions" {
+    provide { Isolated, MinimalStore } {
+        assert (try check_store_options(Options { session_store: true, continue_conversation: true })) is .Err(.Invalid { message }) && message == "continue_conversation with session_store requires the store to implement list_sessions()"
+    }
+}
+
+test "session_store_conformance: test_continue_conversation_ok_when_store_implements_list_sessions" { provide { IsolatedStore } { check_store_options(Options { session_store: true, continue_conversation: true })? } }
+
+test "session_store_conformance: test_continue_with_resume_and_store_lacking_list_sessions" {
+    provide { Isolated, MinimalStore } { check_store_options(Options { session_store: true, continue_conversation: true, resume: .Some("00000000-0000-4000-8000-000000000000") })? }
+}
+
+test "session_store_conformance: test_rejects_file_checkpointing_combo" {
+    provide { IsolatedStore } { assert (try check_store_options(Options { session_store: true, enable_file_checkpointing: true })) is .Err(.Invalid { message }) && message.contains("enable_file_checkpointing") }
+}
+
+test "session_store_conformance: test_defaults_to_cwd" { provide { Isolated } { assert project_key() == project_key(.Some(std.sys.Fs.resolve(".")?)) } }
+
+test "session_store_conformance: test_sanitizes_path" {
+    provide { Isolated } {
+        let key = project_key(.Some("/tmp/my project!"))
+        for mark in ["/", " ", "!"] { assert !key.contains(mark) }
+    }
+}
+
+test "session_store_conformance: test_stable_for_same_path" { provide { Isolated } { assert project_key(.Some("/a/b/c")) == project_key(.Some("/a/b/c")) } }
+
+test "session_store_conformance: test_relative_dir_resolved_to_absolute_before_hashing" {
+    provide { Isolated } {
+        assert project_key(.Some(".")) == project_key_of(std.sys.Fs.resolve(".")?)
+        assert project_key(.Some(".")) != project_key_of(".")
+    }
+}
+
+test "session_store_conformance: test_nfc_normalizes_decomposed_unicode" {
+    provide { Isolated } {
+        with_folder { folder =>
+            let composed = "$folder/caf\u{e9}"
+            let decomposed = "$folder/cafe\u{301}"
+            std.sys.Fs.make_dir_all(composed)?
+            std.sys.Fs.make_dir_all(decomposed)?
+            assert composed != decomposed
+            assert project_key(.Some(composed)) == project_key(.Some(decomposed))
+        }?
+    }
+}
+
+test "session_store_conformance: test_long_path_uses_portable_djb2_suffix" {
+    let path = "/${"a".repeat(LONGEST_KEY + 50)}"
+    provide { Isolated } {
+        let key = project_key(.Some(path.clone()))
+        assert key.ends_with("-${path_hash(path)}")
+        assert key.len() > LONGEST_KEY
+    }
+}

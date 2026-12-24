@@ -1,0 +1,128 @@
+namespace claude_agents
+
+/// Every way the SDK fails. Upstream's exception classes are the variants, and
+/// `Error.is_connection` and `Error.is_process` answer for its two base classes.
+@derive(Eq)
+pub enum Error {
+    /// Upstream's `ClaudeSDKError` and bare `Exception`: a request the CLI refused or never answered.
+    Failed { message: str }
+    /// Upstream's `CLIConnectionError`.
+    Connection { message: str }
+    /// Upstream's `CLINotFoundError`.
+    CliNotFound { message: str }
+    /// Upstream's `ProcessError`.
+    Process(ProcessFailure)
+    /// Upstream's `ResultError`: the CLI exited after reporting an error result.
+    Result(ResultFailure)
+    /// Upstream's `CLIJSONDecodeError`.
+    JsonDecode { line: str, reason: str }
+    /// Upstream's `MessageParseError`.
+    MessageParse { message: str, data: std.json.Value }
+    /// Upstream's `ValueError` and `TypeError`: options or arguments that can't work.
+    Invalid { message: str }
+    /// Upstream's `FileNotFoundError` for a session that isn't there.
+    SessionNotFound { message: str }
+}
+
+/// The CLI process failed.
+@derive(Eq, Show)
+pub struct ProcessFailure {
+    pub message: str
+    pub exit_code: Option<i64> = .None
+    pub stderr: Option<str> = .None
+}
+
+/// The payload of the error result the CLI reported before it exited, so callers can branch on why
+/// the run failed without matching text.
+@derive(Eq)
+pub struct ResultFailure {
+    pub message: str
+    pub exit_code: Option<i64>
+    /// `error_max_turns`, `error_during_execution`, or `success` when the last turn was an API error.
+    pub subtype: Option<str>
+    pub errors: Vec<str>
+    /// For API failures this holds the `API Error: ...` prose.
+    pub result: Option<str>
+    pub api_error_status: Option<i64>
+    pub terminal_reason: Option<str>
+    pub session_id: Option<str>
+    /// The raw `result` message.
+    pub data: std.json.Value
+}
+
+pub fn Error.cli_not_found(message: str, path: Option<str> = .None) -> Error {
+    if path is .Some(p) { .CliNotFound { message: "$message: $p" } } else { .CliNotFound { message: message.clone() } }
+}
+
+pub fn ResultFailure.from_data(message: str, data: std.json.Value, exit_code: Option<i64> = .None) -> ResultFailure {
+    ResultFailure {
+        message: message.clone(),
+        exit_code,
+        subtype: json_str_field(data, "subtype"),
+        errors: result_errors(data),
+        result: json_str_field(data, "result"),
+        api_error_status: if data.get_view("api_error_status") is .Some(v) { v.as_i64() } else { .None },
+        terminal_reason: json_str_field(data, "terminal_reason"),
+        session_id: json_str_field(data, "session_id"),
+        data: if data.is_object() { data.clone() } else { json_empty_object() },
+    }
+}
+
+/// The `errors` of a `result` message as clean text. The CLI sends a list of strings; a bare string
+/// counts as one, and blank or non-string entries are dropped.
+priv fn result_errors(data: std.json.Value) -> Vec<str> {
+    if json_str_field(data, "errors") is .Some(only) {
+        let trimmed = only.trim()
+        return if trimmed.is_empty() { [] } else { [trimmed] }
+    }
+    let raw = json_strs_field(data, "errors") ?? []
+    [e.trim() for e in raw if !e.trim().is_empty()]
+}
+
+/// The text a person reads, as upstream's `str(error)`.
+pub fn Error.text(e: Error) -> str {
+    match e {
+        .Failed { message } => message.clone(),
+        .Connection { message } => message.clone(),
+        .CliNotFound { message } => message.clone(),
+        .Process(p) => process_text(p.message, p.exit_code, p.stderr),
+        .Result(r) => process_text(r.message, r.exit_code, .None),
+        .JsonDecode { line, .. } => "Failed to decode JSON: ${first_chars(line, 100)}...",
+        .MessageParse { message, .. } => message.clone(),
+        .Invalid { message } => message.clone(),
+        .SessionNotFound { message } => message.clone(),
+    }
+}
+
+priv fn process_text(message: str, exit_code: Option<i64>, stderr: Option<str>) -> str {
+    let out = message.clone()
+    if exit_code is .Some(code) { out.push(" (exit code: $code)") }
+    if stderr is .Some(text) && !text.is_empty() { out.push("\nError output: $text") }
+    out
+}
+
+/// At most `n` characters from the start of `s`.
+priv fn first_chars(s: str, n: u64) -> str {
+    let seen: u64 = 0
+    let end: u64 = 0
+    while end < s.len() && seen < n {
+        end += 1
+        while end < s.len() && !s.is_char_boundary(end) { end += 1 }
+        seen += 1
+    }
+    s[0..end].clone()
+}
+
+/// Whether the CLI could not be reached at all: upstream's `except CLIConnectionError`.
+pub fn Error.is_connection(e: Error) -> bool { e is .Connection { .. } | .CliNotFound { .. } }
+
+/// Whether the CLI process ended badly: upstream's `except ProcessError`.
+pub fn Error.is_process(e: Error) -> bool { e is .Process(_) | .Result(_) }
+
+pub fn Error.exit_code(e: Error) -> Option<i64> {
+    match e {
+        .Process(p) => p.exit_code,
+        .Result(r) => r.exit_code,
+        _ => .None,
+    }
+}

@@ -1,0 +1,448 @@
+namespace claude_agents
+
+priv const MIRRORED_CONFIG: str = "/home/user/.claude"
+priv const PROJECTS: str = "/home/user/.claude/projects"
+
+priv fn key_of(path: str, projects: str = PROJECTS) -> Option<SessionKey> { session_key_in(.Posix, "$PROJECTS/$path", projects) }
+
+priv fn plain_key(project: str = "proj", session: str = "sess") -> SessionKey { SessionKey { project_key: project.clone(), session_id: session.clone() } }
+
+test "transcript_mirror: test_main_transcript" { assert key_of("-home-user-repo/abc-123.jsonl") == .Some(plain_key("-home-user-repo", "abc-123")) }
+
+test "transcript_mirror: test_subagent_transcript" {
+    assert key_of("-home-user-repo/abc-123/subagents/agent-xyz.jsonl") == .Some(SessionKey { project_key: "-home-user-repo", session_id: "abc-123", subpath: .Some("subagents/agent-xyz") })
+}
+
+test "transcript_mirror: test_nested_subagent_subpath" {
+    assert key_of("proj/sess/subagents/nested/agent-1.jsonl") == .Some(SessionKey { project_key: "proj", session_id: "sess", subpath: .Some("subagents/nested/agent-1") })
+}
+
+test "transcript_mirror: test_outside_projects_dir_returns_none" { assert session_key_in(.Posix, "/elsewhere/proj/sess.jsonl", PROJECTS).is_none() }
+
+test "transcript_mirror: test_too_few_parts_returns_none" { assert key_of("proj-only.jsonl").is_none() }
+
+test "transcript_mirror: test_three_parts_returns_none" { assert key_of("proj/sess/weird.jsonl").is_none() }
+
+test "transcript_mirror: test_main_transcript_without_jsonl_suffix_returns_none" { assert key_of("proj/sess.txt").is_none() }
+
+test "transcript_mirror: test_relpath_value_error_returns_none" { assert session_key_in(.Windows, "D:\\cfg\\p\\s.jsonl", "C:\\home").is_none() }
+
+test "a transcript on Windows has the same key" {
+    assert session_key_in(.Windows, "C:\\home\\projects\\proj\\sess\\subagents\\agent-1.jsonl", "C:\\home\\projects") == .Some(SessionKey { project_key: "proj", session_id: "sess", subpath: .Some("subagents/agent-1") })
+}
+
+test "transcript_mirror: test_projects_dir_with_trailing_separator" {
+    assert key_of("-home-user-repo/abc-123.jsonl", "$PROJECTS/") == .Some(plain_key("-home-user-repo", "abc-123"))
+    assert key_of("-home-user-repo/abc-123/subagents/agent-xyz.jsonl", "$PROJECTS/") == .Some(SessionKey { project_key: "-home-user-repo", session_id: "abc-123", subpath: .Some("subagents/agent-xyz") })
+}
+
+test "transcript_mirror: test_env_override_takes_precedence" {
+    assert mirrored_projects(Options { env: str_map([("CLAUDE_CONFIG_DIR", "/custom")]) }, str_map([("CLAUDE_CONFIG_DIR", "/ambient")])) == "/custom/projects"
+}
+
+test "transcript_mirror: test_falls_back_to_os_environ_when_override_absent" { assert mirrored_projects(Options {}, str_map([("CLAUDE_CONFIG_DIR", "/ambient")])) == "/ambient/projects" }
+
+test "transcript_mirror: test_empty_string_override_ignored" {
+    assert mirrored_projects(Options { env: str_map([("CLAUDE_CONFIG_DIR", "")]) }, str_map([("CLAUDE_CONFIG_DIR", "/ambient")])) == "/ambient/projects"
+}
+
+/// What goes wrong in a `TroubledStore`.
+priv struct StoreTrouble {
+    /// So many attempts fail before one succeeds.
+    failures: u64 = 0
+    why: str = "boom"
+    /// An append goes on only after this note.
+    waits_for: str = ""
+    /// Every append takes so long, and can't be called off.
+    takes_ms: i64 = 0
+    /// So many attempts take an hour, unless they are called off.
+    hangs: u64 = 0
+}
+
+/// The store behind it, but with trouble. It notes `append 1 begins` and `append 1 done`, and so on.
+priv layer TroubledStore(move trouble: StoreTrouble): SessionStore, AttemptWatch needs { SessionStore, Notes, std.sys.Clock, std.tasks.Tasks } {
+    let seen: std.sync.Shared<std.sync.Mutex<Vec<Attempt>>> = std.sync.Shared.new_mutex<Vec<Attempt>>([])
+    fn append(key: SessionKey, entries: Vec<std.json.Value>) fails { SessionStore.Error } {
+        let at = std.sys.Clock.now()
+        let number = std.sync.Shared.with_mutex(seen, { mut all =>
+            all.push(Attempt { at, key: key.clone(), entries: entries.clone() })
+            all.len()
+        })
+        Notes.note("append $number begins")
+        while !trouble.waits_for.is_empty() && !Notes.notes().contains(trouble.waits_for) { let _ = try std.tasks.sleep(std.time.millis(1)) }
+        if trouble.takes_ms > 0 { block_for(trouble.takes_ms) }
+        if number <= trouble.hangs && (try std.tasks.sleep(std.time.seconds(3_600))).is_err() { fail .Failed { message: "called off" } }
+        if number <= trouble.failures { fail .Failed { message: trouble.why.clone() } }
+        SessionStore.append(key, entries)?
+        Notes.note("append $number done")
+    }
+    fn load(key: SessionKey) -> Option<Vec<std.json.Value>> fails { SessionStore.Error } { SessionStore.load(key)? }
+    fn attempts() -> Vec<Attempt> { std.sync.Shared.with_mutex(seen, { mut all => all.clone() }) }
+}
+
+/// One call of `append`, at a time on the clock.
+priv struct Attempt { at: u64, key: SessionKey, entries: Vec<std.json.Value> }
+
+priv shareable service AttemptWatch { fn attempts() -> Vec<Attempt>; }
+
+/// Waits without noticing a cancellation.
+priv fn block_for(ms: i64) {
+    let quiet = std.sync.Channel.unbounded<()>()
+    let _ = quiet.recv_timeout(ms.to_u64() * 1_000_000)
+    std.sync.Channel.release(move quiet)
+}
+
+priv fn numbered_entry(kind: str, n: u64) -> std.json.Value { json_with(json_with(json_empty_object(), "type", json_str(kind)), "n", std.json.Value.from_i64(n.to_i64())) }
+
+priv fn numbers_of(attempt: Attempt) -> Vec<i64> { [json_i64_field(e, "n") ?? 0 for e in attempt.entries] }
+
+/// A queue that lets more than so many entries or bytes go at once.
+priv fn queue_for(most_entries: u64 = 500, most_bytes: u64 = 1_048_576) -> MirrorQueue { MirrorQueue { most_entries, most_bytes } }
+
+/// Writes what is in the queue to the store.
+priv fn flush_queue(mut q: MirrorQueue, timeout_ms: u64 = 60_000) -> MirrorReport needs { SessionStore, std.Log, std.sys.Clock, std.sys.Random, std.tasks.Tasks } { write_batch(MirrorBatch { projects: PROJECTS.clone(), frames: MirrorQueue.take(mut q) }, timeout_ms) }
+
+/// A machine with a store, tasks and a clock that moves only when somebody waits.
+priv layer MirrorHost = { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, KeptNotes }
+
+test "transcript_mirror: test_enqueue_then_flush_calls_store_append" {
+    provide { MirrorHost, SessionStore.Memory } { provide { TroubledStore(StoreTrouble {}) } {
+        let q = queue_for()
+        assert !MirrorQueue.add(mut q, "$PROJECTS/proj/sess.jsonl", [numbered_entry("user", 1)])
+        assert !MirrorQueue.add(mut q, "$PROJECTS/proj/sess.jsonl", [numbered_entry("assistant", 2)])
+        assert AttemptWatch.attempts().is_empty()
+        let _ = flush_queue(mut q)
+        let calls = AttemptWatch.attempts()
+        assert calls.len() == 1
+        assert calls[0].key == plain_key()
+        assert calls[0].entries == [numbered_entry("user", 1), numbered_entry("assistant", 2)]
+    } }
+}
+
+test "transcript_mirror: test_empty_entries_batch_skips_append" {
+    provide { MirrorHost, SessionStore.Memory } { provide { TroubledStore(StoreTrouble {}) } {
+        let q = queue_for()
+        let _ = MirrorQueue.add(mut q, "$PROJECTS/proj/sess.jsonl", [])
+        let _ = flush_queue(mut q)
+        assert AttemptWatch.attempts().is_empty()
+    } }
+}
+
+test "transcript_mirror: test_coalesces_per_file_path_preserving_order" {
+    provide { MirrorHost, SessionStore.Memory } { provide { TroubledStore(StoreTrouble {}) } {
+        let q = queue_for()
+        let _ = MirrorQueue.add(mut q, "$PROJECTS/p/a.jsonl", [numbered_entry("x", 1)])
+        let _ = MirrorQueue.add(mut q, "$PROJECTS/p/b.jsonl", [numbered_entry("x", 2)])
+        let _ = MirrorQueue.add(mut q, "$PROJECTS/p/a.jsonl", [numbered_entry("x", 3)])
+        let _ = flush_queue(mut q)
+        let calls = AttemptWatch.attempts()
+        assert calls.len() == 2
+        assert calls[0].key.session_id == "a"
+        assert numbers_of(calls[0]) == [1, 3]
+        assert calls[1].key.session_id == "b"
+        assert numbers_of(calls[1]) == [2]
+    } }
+}
+
+test "transcript_mirror: test_default_thresholds" {
+    assert LARGEST_BATCH == 500
+    assert LARGEST_BATCH_BYTES == 1_048_576
+}
+
+test "transcript_mirror: test_append_exception_calls_on_error_and_does_not_raise" {
+    provide { MirrorHost, SessionStore.Memory } { provide { std.sys.Clock.Test } { provide { TroubledStore(StoreTrouble { failures: 99 }) } {
+        let q = queue_for()
+        let _ = MirrorQueue.add(mut q, "$PROJECTS/proj/sess.jsonl", [numbered_entry("x", 1)])
+        let problems = flush_queue(mut q).problems
+        assert problems.len() == 1
+        assert json_field(problems[0], "key") == .Some(plain_key().to_json())
+        assert text_at(problems[0], "error").contains("boom")
+    } } }
+}
+
+test "transcript_mirror: test_append_timeout_calls_on_error" {
+    provide { MirrorHost, SessionStore.Memory } { provide { std.sys.Clock.Test } { provide { TroubledStore(StoreTrouble { hangs: 99 }) } {
+        let q = queue_for()
+        let _ = MirrorQueue.add(mut q, "$PROJECTS/proj/sess.jsonl", [numbered_entry("x", 1)])
+        let report = flush_queue(mut q, 50)
+        assert AttemptWatch.attempts().len() == 1
+        assert report.problems.len() == 1
+        assert text_at(report.problems[0], "error").contains("timed out")
+        // It didn't wait for a second attempt.
+        assert std.sys.Clock.now() == 0
+    } } }
+}
+
+test "transcript_mirror: test_append_timeout_no_concurrent_retry" {
+    provide { MirrorHost, SessionStore.Memory } { provide { TroubledStore(StoreTrouble { takes_ms: 100 }) } {
+        let q = queue_for()
+        let _ = MirrorQueue.add(mut q, "$PROJECTS/proj/sess.jsonl", [numbered_entry("x", 1)])
+        let report = flush_queue(mut q, 20)
+        assert AttemptWatch.attempts().len() == 1
+        assert report.problems.len() == 1
+    } }
+}
+
+test "transcript_mirror: test_append_retries_then_succeeds_no_error_reported" {
+    provide { MirrorHost, SessionStore.Memory } { provide { std.sys.Clock.Test } { provide { TroubledStore(StoreTrouble { failures: 2, why: "transient" }) } {
+        let q = queue_for()
+        let _ = MirrorQueue.add(mut q, "$PROJECTS/proj/sess.jsonl", [numbered_entry("x", 1)])
+        assert flush_queue(mut q).problems.is_empty()
+        // 0.2 seconds before the second attempt and 0.8 before the third.
+        assert [a.at for a in AttemptWatch.attempts()] == [0, 200_000_000, 1_000_000_000]
+        assert SessionStore.load(plain_key())? == .Some([numbered_entry("x", 1)])
+    } } }
+}
+
+test "transcript_mirror: test_append_retries_exhausted_reports_error_once" {
+    provide { MirrorHost, SessionStore.Memory } { provide { std.sys.Clock.Test } { provide { TroubledStore(StoreTrouble { failures: 99 }) } {
+        let q = queue_for()
+        let _ = MirrorQueue.add(mut q, "$PROJECTS/proj/sess.jsonl", [numbered_entry("x", 1)])
+        let report = flush_queue(mut q)
+        assert AttemptWatch.attempts().len() == 3
+        assert report.problems.len() == 1
+        assert text_at(report.problems[0], "error").contains("boom")
+    } } }
+}
+
+test "transcript_mirror: test_unmapped_file_path_is_dropped_silently" {
+    provide { MirrorHost, SessionStore.Memory } { provide { TestLog, TroubledStore(StoreTrouble {}) } {
+        let q = queue_for()
+        let _ = MirrorQueue.add(mut q, "/elsewhere/x.jsonl", [numbered_entry("x", 1)])
+        assert flush_queue(mut q).problems.is_empty()
+        assert AttemptWatch.attempts().is_empty()
+        assert warnings().len() == 1 && warnings()[0].contains("/elsewhere/x.jsonl is not under $PROJECTS")
+    } }
+}
+
+test "transcript_mirror: test_flush_mode_sets_thresholds" {
+    let batched = MirrorQueue.new(.Batched)
+    assert batched.most_entries == LARGEST_BATCH && batched.most_bytes == LARGEST_BATCH_BYTES
+    let eager = MirrorQueue.new(.Eager)
+    assert eager.most_entries == 0 && eager.most_bytes == 0
+}
+
+test "transcript_mirror: test_options_default_is_batched" { assert Options {}.session_store_flush is .Batched }
+
+test "transcript_mirror: test_flag_present_when_session_store_set" { provide { std.sys.Host } { assert command_for(Options { session_store: true })?.contains("--session-mirror") } }
+
+test "transcript_mirror: test_flag_absent_when_session_store_unset" { provide { std.sys.Host } { assert !command_for(Options {})?.contains("--session-mirror") } }
+
+test "transcript_mirror: test_report_mirror_error_injects_system_message" {
+    provide { std.sys.Host } {
+        let message = mirror_error(plain_key("p", "s"), "boom")
+        assert text_at(message, "type") == "system"
+        assert text_at(message, "subtype") == "mirror_error"
+        assert text_at(message, "error") == "boom"
+        assert json_field(message, "key") == .Some(plain_key("p", "s").to_json())
+        assert text_at(message, "session_id") == "s"
+        assert is_uuid(text_at(message, "uuid"))
+    }
+}
+
+/// The CLI wrote these entries to a transcript.
+priv fn mirrors(project: str, session: str, entries: Vec<std.json.Value>) -> Step {
+    let out = std.json.object()
+    out.push("type", json_str("transcript_mirror"))
+    out.push("filePath", json_str("$PROJECTS/$project/$session.jsonl"))
+    out.push("entries", json_list(entries))
+    .Say(out.finish().encode())
+}
+
+priv fn noted_entry(kind: str, id: str) -> std.json.Value { json_with(json_with(json_empty_object(), "type", json_str(kind)), "uuid", json_str(id)) }
+
+priv fn mirrored(flush: StoreFlush = .Batched) -> Options { Options { session_store: true, session_store_flush: flush, env: str_map([("CLAUDE_CONFIG_DIR", MIRRORED_CONFIG.clone())]) } }
+
+/// What a caller saw: the messages, and how many appends were done when each came.
+priv struct MirroredRun { messages: Vec<Message>, appends: Vec<u64> }
+
+/// Runs `query` to its end against a CLI that mirrors its transcripts to the store around it.
+priv fn run_mirrored(steps: Vec<Step>, options: Options) -> MirroredRun needs { std.sys.Host, std.tasks.Tasks, SessionStore, AttemptWatch, Notes } fails { Error } {
+    let run = MirroredRun { messages: [], appends: [] }
+    let script = steps.clone()
+    provide { std.Log.Null, Callbacks.Silent, ScriptedCli(move script, answer_text("{}")) } { watch_run(options, mut run)? }
+    run
+}
+
+priv fn watch_run(options: Options, mut run: MirroredRun) needs { Transport, Callbacks, SessionStore, AttemptWatch, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    query("Hello", options) { mut client => {
+        while client.receive()? is .Some(message) {
+            run.messages.push(message)
+            run.appends.push(AttemptWatch.attempts().len())
+        }
+    } }?
+}
+
+test "transcript_mirror: test_transcript_mirror_frames_not_yielded_and_store_appended" {
+    provide { MirrorHost, SessionStore.Memory } { provide { std.sys.Clock.Test } { provide { TroubledStore(StoreTrouble {}) } {
+        let frame = mirrors("myproj", "mysess", [noted_entry("user", "u1")])
+        let run = run_mirrored([frame.clone(), .Say(ASSISTANT.clone()), frame, .Say(RESULT.clone())], mirrored())?
+        assert run.messages.len() == 2
+        assert run.messages[0] is .Assistant(_)
+        assert run.messages[1] is .Result(_)
+        let calls = AttemptWatch.attempts()
+        assert calls.len() == 1
+        assert calls[0].key == plain_key("myproj", "mysess")
+        assert calls[0].entries == [noted_entry("user", "u1"), noted_entry("user", "u1")]
+    } } }
+}
+
+test "transcript_mirror: test_flush_happens_before_result_yields" {
+    provide { MirrorHost, SessionStore.Memory } { provide { std.sys.Clock.Test } { provide { TroubledStore(StoreTrouble {}) } {
+        let run = run_mirrored([mirrors("proj", "sess", [noted_entry("user", "u1")]), .Say(RESULT.clone())], mirrored())?
+        assert run.messages.len() == 1 && run.messages[0] is .Result(_)
+        assert run.appends == [1]
+    } } }
+}
+
+test "transcript_mirror: test_late_mirror_frames_after_result_still_flushed" {
+    provide { MirrorHost, SessionStore.Memory } { provide { std.sys.Clock.Test } { provide { TroubledStore(StoreTrouble {}) } {
+        let run = run_mirrored([.Say(RESULT.clone()), mirrors("late", "sess", [noted_entry("user", "late-u1")])], mirrored())?
+        assert run.messages.len() == 1 && run.messages[0] is .Result(_)
+        let calls = AttemptWatch.attempts()
+        assert calls.len() == 1
+        assert calls[0].key == plain_key("late", "sess")
+        assert calls[0].entries == [noted_entry("user", "late-u1")]
+    } } }
+}
+
+test "transcript_mirror: test_eager_flush_mode_appends_per_frame_before_result" {
+    provide { MirrorHost, SessionStore.Memory } { provide { std.sys.Clock.Test } { provide { TroubledStore(StoreTrouble {}) } {
+        let steps: Vec<Step> = [
+            mirrors("p", "s", [noted_entry("user", "u1")]), .AwaitNote("append 1 done"), mirrors("p", "s", [noted_entry("assistant", "a1")]), .AwaitNote("append 2 done"), .Say(ASSISTANT.clone()), .Say(RESULT.clone()),
+        ]
+        let run = run_mirrored(steps, mirrored(.Eager))?
+        assert run.messages[0] is .Assistant(_)
+        assert run.appends[0] == 2
+        let calls = AttemptWatch.attempts()
+        assert calls.len() == 2
+        assert calls[0].entries == [noted_entry("user", "u1")]
+        assert calls[1].entries == [noted_entry("assistant", "a1")]
+    } } }
+}
+
+test "transcript_mirror: test_mirror_frames_dropped_when_no_session_store" {
+    provide { MirrorHost, SessionStore.Memory } { provide { std.sys.Clock.Test } { provide { TroubledStore(StoreTrouble {}) } {
+        let run = run_mirrored([mirrors("proj", "sess", [noted_entry("user", "")]), .Say(ASSISTANT.clone()), .Say(RESULT.clone())], Options {})?
+        assert run.messages.len() == 2
+        assert run.messages[0] is .Assistant(_)
+        assert run.messages[1] is .Result(_)
+        assert AttemptWatch.attempts().is_empty()
+    } } }
+}
+
+test "transcript_mirror: test_store_append_failure_yields_mirror_error_message" {
+    provide { MirrorHost, SessionStore.Memory } { provide { std.sys.Clock.Test } { provide { TroubledStore(StoreTrouble { failures: 99, why: "disk full" }) } {
+        let run = run_mirrored([mirrors("proj", "sess", [noted_entry("user", "")]), .Say(RESULT.clone())], mirrored())?
+        assert run.messages.len() == 2
+        assert run.messages[0] is .System(m) && m.subtype == "mirror_error" && m.detail is .MirrorError(e) && e.error.contains("disk full") && e.key == .Some(plain_key())
+        assert run.messages[1] is .Result(_)
+    } } }
+}
+
+/// A frame with entries numbered from `first` to `last`.
+priv fn mirrors_numbers(first: u64, last: u64) -> Step { mirrors("proj", "sess", [numbered_entry("x", n) for n in first..=last]) }
+
+test "transcript_mirror: test_eager_flush_on_entry_count_threshold" {
+    let q = queue_for(5)
+    assert !MirrorQueue.add(mut q, "a", [numbered_entry("x", n) for n in 0..5])
+    assert MirrorQueue.add(mut q, "a", [numbered_entry("x", 5)])
+    provide { MirrorHost, SessionStore.Memory } { provide { std.sys.Clock.Test } { provide { TroubledStore(StoreTrouble {}) } {
+        // The CLI doesn't go on until the store has the frame, though no turn has ended.
+        let run = run_mirrored([mirrors_numbers(1, 501), .AwaitNote("append 1 done"), .Say(RESULT.clone())], mirrored())?
+        assert run.messages.len() == 1
+        let calls = AttemptWatch.attempts()
+        assert calls.len() == 1
+        assert calls[0].entries.len() == 501
+    } } }
+}
+
+test "transcript_mirror: test_eager_flush_on_byte_threshold" {
+    let q = queue_for(500, 100)
+    assert !MirrorQueue.add(mut q, "a", [noted_entry("x", "a".repeat(20))])
+    assert MirrorQueue.add(mut q, "a", [noted_entry("x", "a".repeat(200))])
+    provide { MirrorHost, SessionStore.Memory } { provide { std.sys.Clock.Test } { provide { TroubledStore(StoreTrouble {}) } {
+        let run = run_mirrored([mirrors("proj", "sess", [noted_entry("x", "a".repeat(1_100_000))]), .AwaitNote("append 1 done"), .Say(RESULT.clone())], mirrored())?
+        assert run.messages.len() == 1
+        assert AttemptWatch.attempts().len() == 1
+    } } }
+}
+
+test "transcript_mirror: test_eager_mode_flushes_per_frame" {
+    provide { MirrorHost, SessionStore.Memory } { provide { std.sys.Clock.Test } { provide { TroubledStore(StoreTrouble {}) } {
+        let _ = run_mirrored([mirrors_numbers(1, 1), .AwaitNote("append 1 done"), mirrors_numbers(2, 2), .AwaitNote("append 2 done"), .Exit], mirrored(.Eager))?
+        assert [numbers_of(call) for call in AttemptWatch.attempts()] == [[1], [2]]
+    } } }
+}
+
+test "transcript_mirror: test_two_eager_flushes_do_not_interleave_or_duplicate" {
+    provide { MirrorHost, SessionStore.Memory } { provide { std.sys.Clock.Test } { provide { TroubledStore(StoreTrouble { waits_for: "go" }) } {
+        let _ = run_mirrored([mirrors_numbers(1, 1), .AwaitNote("append 1 begins"), mirrors_numbers(2, 2), .Note("go"), .Say(RESULT.clone())], mirrored(.Eager))?
+        assert [numbers_of(call) for call in AttemptWatch.attempts()] == [[1], [2]]
+        assert [n.clone() for n in Notes.notes() if n.starts_with("append")] == ["append 1 begins", "append 1 done", "append 2 begins", "append 2 done"]
+    } } }
+}
+
+test "transcript_mirror: test_flush_awaits_in_flight_eager_flush" {
+    provide { MirrorHost, SessionStore.Memory } { provide { std.sys.Clock.Test } { provide { TroubledStore(StoreTrouble { takes_ms: 50 }) } {
+        let run = run_mirrored([mirrors_numbers(1, 501), .AwaitNote("append 1 begins"), mirrors_numbers(502, 502), .Say(RESULT.clone())], mirrored())?
+        assert run.appends == [2]
+        let kept = SessionStore.load(plain_key())? ?? []
+        assert [json_i64_field(e, "n") ?? 0 for e in kept] == [n.to_i64() for n in 1..=502]
+    } } }
+}
+
+/// Opens a session, reads one message and leaves.
+priv fn read_one(steps: Vec<Step>, options: Options) needs { std.sys.Host, std.tasks.Tasks, SessionStore, Notes } fails { Error } {
+    let script = steps.clone()
+    provide { std.Log.Null, Callbacks.Silent, ScriptedCli(move script, answer_text("{}")) } { with_client(options) { mut client => { let _ = client.receive()? } }? }
+}
+
+test "transcript_mirror: test_close_flushes_pending" {
+    provide { MirrorHost, SessionStore.Memory } { provide { std.sys.Clock.Test } { provide { TroubledStore(StoreTrouble {}) } {
+        read_one([mirrors_numbers(1, 1), .Say(ASSISTANT.clone())], mirrored())?
+        assert [numbers_of(call) for call in AttemptWatch.attempts()] == [[1]]
+    } } }
+}
+
+test "closing also saves the transcripts nobody has read yet" {
+    provide { MirrorHost, SessionStore.Memory } { provide { std.sys.Clock.Test } { provide { TroubledStore(StoreTrouble {}) } {
+        read_one([mirrors_numbers(1, 1), .Say(ASSISTANT.clone()), mirrors_numbers(2, 2), .Say(ASSISTANT.clone()), mirrors_numbers(3, 3)], mirrored())?
+        assert [numbers_of(call) for call in AttemptWatch.attempts()] == [[1, 2, 3]]
+    } } }
+}
+
+/// Opens a session in a scope, and cancels the scope once the store has begun to write.
+priv fn cancel_during_append(steps: Vec<Step>, options: Options) needs { std.sys.Host, std.tasks.Tasks, SessionStore, Notes } fails { Error } {
+    let script = steps.clone()
+    provide { std.Log.Null, Callbacks.Silent, ScriptedCli(move script, answer_text("{}")) } {
+        scope {
+            let scope_of_client = std.tasks.scope_token()
+            with_client(options) { mut client => {
+                let _ = client.receive()?
+                scope_of_client.cancel()
+                let _ = client.receive()?
+            } }?
+        }
+    }
+}
+
+test "close_cancellation: test_cancel_during_the_last_store_write" {
+    provide { MirrorHost, SessionStore.Memory } { provide { std.sys.Clock.Test } { provide { TroubledStore(StoreTrouble { waits_for: "go", takes_ms: 5 }) } {
+        // The first append is under way when the task is cancelled, and the last frame is unread.
+        let steps: Vec<Step> = [mirrors_numbers(1, 1), .AwaitNote("append 1 begins"), .Note("go"), .Say(ASSISTANT.clone()), mirrors_numbers(2, 2)]
+        let ran = try cancel_during_append(steps, mirrored(.Eager))
+        assert text_of_failure(ran).contains("cancelled")
+        let kept = SessionStore.load(plain_key())? ?? []
+        assert [json_i64_field(e, "n") ?? 0 for e in kept] == [1, 2]
+    } } }
+}
+
+test "an append that a cancellation stopped is done again" {
+    provide { MirrorHost, SessionStore.Memory } { provide { std.sys.Clock.Test } { provide { TroubledStore(StoreTrouble { hangs: 1 }) } {
+        let steps: Vec<Step> = [mirrors_numbers(1, 1), .AwaitNote("append 1 begins"), .Say(ASSISTANT.clone()), mirrors_numbers(2, 2)]
+        assert (try cancel_during_append(steps, mirrored(.Eager))).is_err()
+        assert [numbers_of(call) for call in AttemptWatch.attempts()] == [[1], [1, 2]]
+        assert [n.clone() for n in Notes.notes() if n.ends_with("done")] == ["append 2 done"]
+    } } }
+}

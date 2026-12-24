@@ -1,0 +1,275 @@
+namespace claude_agents
+
+/// Why arguments don't pass a tool's input schema.
+@derive(Eq, Show)
+priv enum SchemaFault {
+    Mismatch { message: str }
+    /// The schema itself can't be used.
+    BadSchema { message: str }
+}
+
+/// One mismatch and how deep in the value it is.
+priv struct Finding { depth: u64, weak: bool, message: str }
+
+/// Checks a value against a JSON Schema with the keywords tool inputs use. `format` and other
+/// annotations check nothing, as in upstream's validator, and a `$ref` must point inside the schema.
+///
+/// Of several mismatches it reports the outermost, worded as upstream's validator words it.
+priv fn check_against_schema(value: std.json.Value, schema: std.json.Value) fails { SchemaFault } {
+    let found: Vec<Finding> = []
+    SchemaCheck { root: schema.clone() }.visit(value, schema, 0, mut found, 0)?
+    if found.is_empty() { return }
+    let best: u64 = 0
+    for i in 1..found.len() {
+        if found[i].depth < found[best].depth || (found[i].depth == found[best].depth && found[best].weak && !found[i].weak) { best = i }
+    }
+    fail .Mismatch { message: found[best].message.clone() }
+}
+
+priv struct SchemaCheck { root: std.json.Value }
+
+/// Stops a schema that refers to itself without end.
+priv const MAX_SCHEMA_NESTING: u64 = 200
+
+priv fn SchemaCheck.visit(c: SchemaCheck, v: std.json.Value, schema: std.json.Value, depth: u64, mut out: Vec<Finding>, nesting: u64) fails { SchemaFault } {
+    if nesting > MAX_SCHEMA_NESTING { fail .BadSchema { message: "The input schema nests too deeply" } }
+    if schema.as_bool() is .Some(anything) {
+        if !anything { out.push(Finding { depth, weak: false, message: "False schema does not allow ${python_repr(v)}" }) }
+        return
+    }
+    if !schema.is_object() { fail .BadSchema { message: "${python_repr(schema)} is not of type 'object', 'boolean'" } }
+    for keyword in json_keys(schema) {
+        let rule = json_member(schema, keyword) ?? .Null
+        let fault = c.check_keyword(v, schema, keyword, rule, depth, mut out, nesting)?
+        if fault is .Some(message) { out.push(Finding { depth, weak: keyword == "anyOf" || keyword == "oneOf", message }) }
+    }
+}
+
+priv fn SchemaCheck.check_keyword(c: SchemaCheck, v: std.json.Value, schema: std.json.Value, keyword: str, rule: std.json.Value, depth: u64, mut out: Vec<Finding>, nesting: u64) -> Option<str> fails { SchemaFault } {
+    match keyword {
+        "$$ref" => c.visit(v, c.resolve(rule)?, depth, mut out, nesting + 1)?,
+        "type" => return type_fault(v, rule)?,
+        "enum" => {
+            for allowed in json_items(rule) { if json_equal(v, allowed) { return .None } }
+            return .Some("${python_repr(v)} is not one of ${python_repr(rule)}")
+        },
+        "const" => if !json_equal(v, rule) { return .Some("${python_repr(rule)} was expected") },
+        "properties" => for name in json_keys(rule) {
+            if json_member(v, name) is .Some(member) { c.visit(member, json_member(rule, name) ?? .Null, depth + 1, mut out, nesting + 1)? }
+        },
+        "patternProperties" => for pattern in json_keys(rule) {
+            for name in json_keys(v) {
+                if pattern_found(pattern, name)? { c.visit(json_member(v, name) ?? .Null, json_member(rule, pattern) ?? .Null, depth + 1, mut out, nesting + 1)? }
+            }
+        },
+        "additionalProperties" => return c.check_additional(v, schema, rule, depth, mut out, nesting)?,
+        "propertyNames" => for name in json_keys(v) { c.visit(json_str(name), rule, depth, mut out, nesting + 1)? },
+        "required" => if v.is_object() {
+            for name in json_as_strs(rule) ?? [] {
+                if v.get_view(name).is_none() { out.push(Finding { depth, weak: false, message: "${python_repr(json_str(name))} is a required property" }) }
+            }
+        },
+        "dependentRequired" => for name in json_keys(rule) {
+            if v.get_view(name).is_none() { continue }
+            for other in json_strs_field(rule, name) ?? [] {
+                if v.get_view(other).is_none() { return .Some("${python_repr(json_str(other))} is a dependency of ${python_repr(json_str(name))}") }
+            }
+        },
+        "items" => if v.is_array() {
+            let fixed = json_items(json_field(schema, "prefixItems") ?? .Null).len()
+            let items = json_items(v)
+            for i in fixed..items.len() { c.visit(items[i], rule, depth + 1, mut out, nesting + 1)? }
+        },
+        "prefixItems" => if v.is_array() {
+            let items = json_items(v)
+            let rules = json_items(rule)
+            for i in 0..std.num.min(items.len(), rules.len()) { c.visit(items[i], rules[i], depth + 1, mut out, nesting + 1)? }
+        },
+        "contains" => if v.is_array() {
+            for item in json_items(v) { if c.accepts(item, rule, nesting)? { return .None } }
+            return .Some("${python_repr(v)} does not contain items matching the given schema")
+        },
+        "allOf" => for part in json_items(rule) { c.visit(v, part, depth, mut out, nesting + 1)? },
+        "anyOf" => {
+            for part in json_items(rule) { if c.accepts(v, part, nesting)? { return .None } }
+            return .Some("${python_repr(v)} is not valid under any of the given schemas")
+        },
+        "oneOf" => {
+            let matches: Vec<std.json.Value> = []
+            for part in json_items(rule) { if c.accepts(v, part, nesting)? { matches.push(part.clone()) } }
+            if matches.is_empty() { return .Some("${python_repr(v)} is not valid under any of the given schemas") }
+            if matches.len() > 1 { return .Some("${python_repr(v)} is valid under each of ${python_repr(matches[1])}, ${python_repr(matches[0])}") }
+        },
+        "not" => if c.accepts(v, rule, nesting)? { return .Some("${python_repr(v)} should not be valid under ${python_repr(rule)}") },
+        "if" => {
+            let branch = if c.accepts(v, rule, nesting)? { "then" } else { "else" }
+            if json_member(schema, branch) is .Some(next) { c.visit(v, next, depth, mut out, nesting + 1)? }
+        },
+        _ => return size_fault(v, keyword, rule)?,
+    }
+    .None
+}
+
+priv fn SchemaCheck.accepts(c: SchemaCheck, v: std.json.Value, schema: std.json.Value, nesting: u64) -> bool fails { SchemaFault } {
+    let found: Vec<Finding> = []
+    c.visit(v, schema, 0, mut found, nesting + 1)?
+    found.is_empty()
+}
+
+priv fn SchemaCheck.check_additional(c: SchemaCheck, v: std.json.Value, schema: std.json.Value, rule: std.json.Value, depth: u64, mut out: Vec<Finding>, nesting: u64) -> Option<str> fails { SchemaFault } {
+    let known = json_field(schema, "properties") ?? .Null
+    let patterns = json_keys(json_field(schema, "patternProperties") ?? .Null)
+    let extra: Vec<str> = []
+    for name in json_keys(v) {
+        if known.get_view(name).is_some() { continue }
+        let matched = false
+        for pattern in patterns { if pattern_found(pattern, name)? { matched = true } }
+        if !matched { extra.push(name.clone()) }
+    }
+    if rule.as_bool() == .Some(false) {
+        if extra.is_empty() { return .None }
+        let shown: Vec<str> = [python_repr(json_str(name)) for name in extra]
+        let verb = if extra.len() == 1 { "was" } else { "were" }
+        return .Some("Additional properties are not allowed (${std.text.join(shown, ", ")} $verb unexpected)")
+    }
+    for name in extra { c.visit(json_member(v, name) ?? .Null, rule, depth + 1, mut out, nesting + 1)? }
+    .None
+}
+
+/// The part of the schema a `$ref` such as `#/$defs/Point` names.
+priv fn SchemaCheck.resolve(c: SchemaCheck, target: std.json.Value) -> std.json.Value fails { SchemaFault } {
+    let path = target.as_str() ?? ""
+    if path == "#" { return c.root.clone() }
+    if path.starts_with("#/") {
+        let node = c.root.clone()
+        let known = true
+        for step in path[2..path.len()].clone().split("/") {
+            let key = step.replace("~1", "/").replace("~0", "~")
+            let next: Option<std.json.Value> = if node.is_array() {
+                if node.at_view(std.num.parse_u64(key) ?? std.u64.MAX) is .Some(item) { .Some(item.to_owned()) } else { .None }
+            } else { json_member(node, key) }
+            if next is .Some(found) { node = found.clone() } else { known = false }
+        }
+        if known { return node }
+    }
+    fail .BadSchema { message: "Unresolvable JSON pointer: ${python_repr(target)}" }
+}
+
+priv fn type_fault(v: std.json.Value, rule: std.json.Value) -> Option<str> fails { SchemaFault } {
+    let names: Vec<str> = if rule.as_str() is .Some(one) { [one.clone()] } else { json_as_strs(rule) ?? [] }
+    for name in names { if has_json_type(v, name)? { return .None } }
+    let shown: Vec<str> = [python_repr(json_str(n)) for n in names]
+    .Some("${python_repr(v)} is not of type ${std.text.join(shown, ", ")}")
+}
+
+priv fn has_json_type(v: std.json.Value, name: str) -> bool fails { SchemaFault } {
+    match name {
+        "string" => v.is_str(),
+        "integer" => v.is_number() && is_whole(v),
+        "number" => v.is_number(),
+        "boolean" => v.is_bool(),
+        "array" => v.is_array(),
+        "object" => v.is_object(),
+        "null" => v.is_null(),
+        _ => fail .BadSchema { message: "${python_repr(json_str(name))} is not valid under any of the given schemas" },
+    }
+}
+
+/// Whether a number is whole: `2.0` is an integer in JSON Schema.
+priv fn is_whole(v: std.json.Value) -> bool {
+    if python_type_name(v) == "int" { return true }
+    let n = v.as_f64() ?? 0.5
+    n == n.floor()
+}
+
+priv fn size_fault(v: std.json.Value, keyword: str, rule: std.json.Value) -> Option<str> fails { SchemaFault } {
+    let limit = rule.as_f64() ?? 0.0
+    let shown = python_repr(v)
+    if v.is_number() {
+        let n = v.as_f64() ?? 0.0
+        return match keyword {
+            "minimum" => if n < limit { .Some("$shown is less than the minimum of ${python_repr(rule)}") } else { .None },
+            "maximum" => if n > limit { .Some("$shown is greater than the maximum of ${python_repr(rule)}") } else { .None },
+            "exclusiveMinimum" => if n <= limit { .Some("$shown is less than or equal to the minimum of ${python_repr(rule)}") } else { .None },
+            "exclusiveMaximum" => if n >= limit { .Some("$shown is greater than or equal to the maximum of ${python_repr(rule)}") } else { .None },
+            "multipleOf" => if limit != 0.0 && (n / limit) != (n / limit).floor() { .Some("$shown is not a multiple of ${python_repr(rule)}") } else { .None },
+            _ => .None,
+        }
+    }
+    if v.as_str() is .Some(text) {
+        let length = count_chars(text).to_f64()
+        return match keyword {
+            "minLength" => if length < limit { .Some(if limit == 1.0 { "$shown should be non-empty" } else { "$shown is too short" }) } else { .None },
+            "maxLength" => if length > limit { .Some(if limit == 0.0 { "$shown is expected to be empty" } else { "$shown is too long" }) } else { .None },
+            "pattern" => if pattern_found(rule.as_str() ?? "", text)? { .None } else { .Some("$shown does not match ${python_repr(rule)}") },
+            _ => .None,
+        }
+    }
+    let length = v.len().to_f64()
+    if v.is_array() {
+        return match keyword {
+            "minItems" => if length < limit { .Some(if limit == 1.0 { "$shown should be non-empty" } else { "$shown is too short" }) } else { .None },
+            "maxItems" => if length > limit { .Some(if limit == 0.0 { "$shown is expected to be empty" } else { "$shown is too long" }) } else { .None },
+            "uniqueItems" => if rule.as_bool() == .Some(true) && has_duplicates(json_items(v)) { .Some("$shown has non-unique elements") } else { .None },
+            _ => .None,
+        }
+    }
+    if v.is_object() {
+        return match keyword {
+            "minProperties" => if length < limit { .Some("$shown does not have enough properties") } else { .None },
+            "maxProperties" => if length > limit { .Some("$shown has too many properties") } else { .None },
+            _ => .None,
+        }
+    }
+    .None
+}
+
+priv fn count_chars(text: str) -> u64 {
+    let n: u64 = 0
+    for _ in text.chars() { n += 1 }
+    n
+}
+
+priv fn has_duplicates(items: Vec<std.json.Value>) -> bool {
+    for i in 0..items.len() { for j in i + 1..items.len() { if json_equal(items[i], items[j]) { return true } } }
+    false
+}
+
+/// JSON Schema's equality: numbers by value, and never a number with a boolean.
+priv fn json_equal(a: std.json.Value, b: std.json.Value) -> bool { json_same(a, b) }
+
+priv fn pattern_found(pattern: str, text: str) -> bool fails { SchemaFault } {
+    let compiled = try regex.compile_pcre(pattern)
+    match compiled {
+        .Ok(m) => m.is_match(text),
+        .Err(_) => fail .BadSchema { message: "${python_repr(json_str(pattern))} is not a 'regex'" },
+    }
+}
+
+/// `v` as Python's `repr` writes it, which is how upstream's validator quotes values.
+priv fn python_repr(v: std.json.Value) -> str {
+    match v {
+        .Null => "None",
+        .Bool { value } => if value { "True" } else { "False" },
+        .Number { value } => value.text.clone(),
+        .Str { value } => python_str_repr(value),
+        .List { .. } => {
+            let shown: Vec<str> = [python_repr(item) for item in json_items(v)]
+            "[${std.text.join(shown, ", ")}]"
+        },
+        .Object { .. } => {
+            let shown: Vec<str> = ["${python_str_repr(key)}: ${python_repr(json_member(v, key) ?? .Null)}" for key in json_keys(v)]
+            "{${std.text.join(shown, ", ")}}"
+        },
+    }
+}
+
+priv fn python_str_repr(s: str) -> str {
+    let quote = if s.contains("'") && !s.contains("\"") { "\"" } else { "'" }
+    let out = quote.clone()
+    for c in s.chars() {
+        if c == '\\' { out.push("\\\\") } else if c == '\n' { out.push("\\n") } else if c == '\r' { out.push("\\r") } else if c == '\t' { out.push("\\t") } else if c == '\'' && quote == "'" { out.push("\\'") } else { out.push_char(c) }
+    }
+    out.push(quote)
+    out
+}

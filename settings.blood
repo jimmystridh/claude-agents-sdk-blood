@@ -1,0 +1,188 @@
+namespace claude_agents
+
+/// The `--settings` value: `Options.settings`, with `Options.sandbox` merged in when it is set.
+///
+/// The settings that hold the sandbox then come from `Options.settings`, or else from
+/// `extra_args["settings"]`. Claude Code reads only the last `--settings`, so they go out as one.
+/// Settings that can't be loaded fail: going on would drop the caller's rules and hooks.
+priv fn settings_value(options: Options, environment: Map<str, str>, flavor: std.path.PathFlavor) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let .Some(sandbox) = options.sandbox.clone() else { return options.settings.clone() }
+    let settings = if options.settings.is_some() { options.settings.clone() } else { options.extra_args.lookup("settings") ?? .None }
+    let loaded = json_empty_object()
+    let file: Option<str> = .None
+    if settings is .Some(text) {
+        let text = text.trim()
+        if text.starts_with("{") && text.ends_with("}") {
+            loaded = parse_settings(text)?
+        } else {
+            let path = std.path.join_in(flavor, options.cwd ?? "", text)
+            loaded = parse_settings(read_settings(path, text)?)?
+            if !loaded.is_object() { fail settings_failure("$path must contain a JSON object") }
+            let real = resolved(path)
+            loaded = with_absolute_paths(loaded, std.path.parent_in(flavor, real) ?? "", sandbox, flavor)
+            file = .Some(real)
+        }
+    }
+    let home = home_dir(options, environment, flavor)
+    loaded = json_with(loaded, "sandbox", merge_sandbox(json_field(loaded, "sandbox") ?? .Null, sandbox, home, flavor))
+    if file is .Some(path) { loaded = protect_settings_file(loaded, path, options, flavor) }
+    .Some(loaded.encode())
+}
+
+priv fn settings_failure(why: str) -> Error { .Connection { message: "Failed to load settings: $why" } }
+
+priv fn home_dir(options: Options, environment: Map<str, str>, flavor: std.path.PathFlavor) -> str {
+    let name = if flavor is .Windows { "USERPROFILE" } else { "HOME" }
+    if options.env.lookup(name) is .Some(home) && !home.is_empty() { return home.clone() }
+    environment.lookup(name) ?? "~"
+}
+
+priv fn parse_settings(text: str) -> std.json.Value fails { Error } {
+    std.json.Value.parse(text) catch { std.json.Bad { .. } => (fail settings_failure("not valid JSON")) }
+}
+
+/// Reads a settings file, with or without a byte-order mark. `given` is what the caller wrote: text
+/// with a brace is probably broken JSON, which can hold secrets, so the failure doesn't quote it.
+priv fn read_settings(path: str, given: str) -> str needs { std.sys.Fs } fails { Error } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, path: named } => (fail settings_failure(if given.contains("{") { std.text.show(kind) } else { "$named: ${std.text.show(kind)}" })),
+        std.Malformed { .. } => (fail settings_failure("$path is not UTF-8")),
+    }
+    without_byte_order_mark(text)
+}
+
+/// PowerShell starts a text file with such a mark.
+priv fn without_byte_order_mark(text: str) -> str { if text.starts_with("\u{feff}") { text[3..text.len()].clone() } else { text.clone() } }
+
+priv fn resolved(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.resolve(path) ?? path.clone() }
+
+/// An absolute path as permission rules spell it: `//home/a`, or `C:/a` on Windows.
+priv fn rule_path(path: str, flavor: std.path.PathFlavor) -> str {
+    let slashed = if flavor is .Windows { path.replace("\\", "/") } else { path.clone() }
+    let start: u64 = 0
+    while start < slashed.len() && slashed.byte(start) == '/' { start += 1 }
+    let pattern = if start > 0 { "//" } else { "" }
+    // Escaped once for the gitignore-style pattern, then for the Tool(...) around it.
+    for c in slashed[start..slashed.len()].chars() {
+        match c {
+            '\\' => pattern.push("\\\\\\\\"),
+            '*' => pattern.push("\\\\*"),
+            '[' => pattern.push("[[]"),
+            '(' => pattern.push("\\("),
+            ')' => pattern.push("\\)"),
+            _ => pattern.push_char(c),
+        }
+    }
+    pattern
+}
+
+/// Adds to the list at `keys`, making what is missing. A value of another type on the way is left
+/// alone: Claude Code reports it.
+priv fn append_setting(node: std.json.Value, keys: [str], entry: str) -> std.json.Value {
+    if keys.len == 0 {
+        if !node.is_null() && !node.is_array() { return node.clone() }
+        let items = json_items(node)
+        items.push(json_str(entry))
+        return json_list(items)
+    }
+    if !node.is_null() && !node.is_object() { return node.clone() }
+    let object = if node.is_null() { json_empty_object() } else { node.clone() }
+    let child = json_field(object, keys[0]) ?? .Null
+    json_with(object, keys[0], append_setting(child, keys[1..keys.len], entry))
+}
+
+/// Keeps sandboxed commands from writing the settings file and asks before Claude edits it. Claude
+/// Code does this itself only when it is given the file's path.
+priv fn protect_settings_file(settings: std.json.Value, file: str, options: Options, flavor: std.path.PathFlavor) -> std.json.Value {
+    let out = append_setting(settings, ["sandbox", "filesystem", "denyWrite"], file)
+    // An ask rule would also apply in bypassPermissions mode, where nothing else asks.
+    if starts_in_bypass_mode(settings, options) { return out }
+    append_setting(out, ["permissions", "ask"], "Edit(${rule_path(file, flavor)})")
+}
+
+priv fn starts_in_bypass_mode(settings: std.json.Value, options: Options) -> bool {
+    if options.extra_args.contains("dangerously-skip-permissions") { return true }
+    let flag = (options.extra_args.lookup("permission-mode") ?? .None) ?? ""
+    let mode = if !flag.is_empty() { flag } else if options.permission_mode is .Some(m) { m.as_str() } else {
+        json_str_field(json_field(settings, "permissions") ?? .Null, "defaultMode") ?? ""
+    }
+    mode == "bypassPermissions"
+}
+
+/// Rewrites the paths that are relative to the settings file's folder: in settings sent as text,
+/// Claude Code reads them from a temporary folder. Those that allow access are dropped when the
+/// sandbox option denies reads, since an absolute one could reach a denied path through a link.
+priv fn with_absolute_paths(settings: std.json.Value, folder: str, sandbox: std.json.Value, flavor: std.path.PathFlavor) -> std.json.Value {
+    let limits = json_field(sandbox, "filesystem") ?? .Null
+    let drop_allows = json_items(without_nulls(json_field(limits, "denyRead") ?? .Null)).len() > 0
+    let out = settings.clone()
+    for key in ["allowRead", "allowWrite", "denyRead", "denyWrite"] {
+        out = with_absolute_entries(out, ["sandbox", "filesystem", key.clone()], folder, drop_allows && key.starts_with("allow"), false, flavor)
+    }
+    for key in ["allow", "ask", "deny"] {
+        out = with_absolute_entries(out, ["permissions", key.clone()], folder, drop_allows && key == "allow", true, flavor)
+    }
+    with_absolute_credentials(out, folder, flavor)
+}
+
+priv fn with_absolute_entries(node: std.json.Value, keys: [str], folder: str, drop: bool, rules: bool, flavor: std.path.PathFlavor) -> std.json.Value {
+    if keys.len > 0 {
+        let .Some(child) = json_field(node, keys[0]) else { return node.clone() }
+        return json_with(node, keys[0], with_absolute_entries(child, keys[1..keys.len], folder, drop, rules, flavor))
+    }
+    if !node.is_array() { return node.clone() }
+    let out: Vec<std.json.Value> = []
+    for entry in json_items(node) {
+        let .Some(text) = entry.as_str() else {
+            out.push(entry.clone())
+            continue
+        }
+        let absolute = if rules { absolute_rule(text, folder, flavor) } else { absolute_path(text, folder, flavor) }
+        if !drop || absolute == text { out.push(json_str(absolute)) }
+    }
+    json_list(out)
+}
+
+priv fn with_absolute_credentials(settings: std.json.Value, folder: str, flavor: std.path.PathFlavor) -> std.json.Value {
+    let .Some(sandbox) = json_field(settings, "sandbox") else { return settings.clone() }
+    let .Some(credentials) = json_field(sandbox, "credentials") else { return settings.clone() }
+    let .Some(files) = json_field(credentials, "files") else { return settings.clone() }
+    if !files.is_array() { return settings.clone() }
+    let out: Vec<std.json.Value> = []
+    for file in json_items(files) {
+        if json_str_field(file, "path") is .Some(path) {
+            out.push(json_with(file, "path", json_str(absolute_path(path, folder, flavor))))
+        } else {
+            out.push(file.clone())
+        }
+    }
+    json_with(settings, "sandbox", json_with(sandbox, "credentials", json_with(credentials, "files", json_list(out))))
+}
+
+priv fn absolute_path(path: str, folder: str, flavor: std.path.PathFlavor) -> str {
+    let stripped = path.trim()
+    if is_anchored(stripped, flavor) || is_expanded(stripped, flavor) { return path.clone() }
+    let sep = if flavor is .Windows { "\\" } else { "/" }
+    "$folder$sep$stripped"
+}
+
+priv fn is_anchored(path: str, flavor: std.path.PathFlavor) -> bool {
+    path.starts_with("/") || (flavor is .Windows && (path.starts_with("\\") || (path.len() > 1 && path.byte(1) == ':')))
+}
+
+/// Whether Claude Code expands the start of `path`: `~`, and on Windows variables like `%APPDATA%`.
+priv fn is_expanded(path: str, flavor: std.path.PathFlavor) -> bool {
+    if path == "~" || path.starts_with("~/") { return true }
+    if !(flavor is .Windows) { return false }
+    if path.starts_with("~\\") { return true }
+    if !path.starts_with("%") { return false }
+    let end = path.find_from("%", 1) ?? { return false }
+    end > 1 && !path[1..end].contains("/") && !path[1..end].contains("\\")
+}
+
+/// In a rule, `/a` starts from the file's folder and `//a` is absolute.
+priv fn absolute_rule(rule: str, folder: str, flavor: std.path.PathFlavor) -> str {
+    if !(rule.starts_with("Read(/") || rule.starts_with("Edit(/")) { return rule.clone() }
+    if rule.len() > 6 && rule.byte(6) == '/' { return rule.clone() }
+    "${rule[0..5]}${rule_path(folder, flavor)}${rule[5..rule.len()]}"
+}

@@ -1,0 +1,704 @@
+namespace claude_agents
+
+test "transport: test_build_command_basic" {
+    provide { std.sys.Host } {
+        let cmd = command_for(Options {})?
+        assert cmd[0] == "/usr/bin/claude"
+        assert cmd.contains("--output-format")
+        assert cmd.contains("stream-json")
+        assert cmd.contains("--input-format")
+        assert !cmd.contains("--print")
+        assert flag_value(cmd, "--system-prompt") == ""
+    }
+}
+
+test "transport: test_build_command_include_hook_events" {
+    provide { std.sys.Host } {
+        assert command_for(Options { include_hook_events: true })?.contains("--include-hook-events")
+        assert !command_for(Options {})?.contains("--include-hook-events")
+    }
+}
+
+test "transport: test_build_command_strict_mcp_config" {
+    provide { std.sys.Host } {
+        assert command_for(Options { strict_mcp_config: true })?.contains("--strict-mcp-config")
+        assert !command_for(Options {})?.contains("--strict-mcp-config")
+    }
+}
+
+test "transport: test_build_command_resume_and_session_id" {
+    let id = "8f8b1c0e-2b1e-4a3f-9c2d-5e6f7a8b9c0d"
+    provide { std.sys.Host } {
+        let cmd = command_for(Options { resume: .Some("abc123"), session_id: .Some(id.clone()) })?
+        assert cmd.contains("--resume=abc123")
+        assert cmd.contains("--session-id=$id")
+        for loose in ["--resume", "--session-id", "abc123", id.clone()] { assert !cmd.contains(loose) }
+    }
+}
+
+test "transport: test_build_command_resume_session_at_and_drops_turn" {
+    let at = "0d78eb23-2d48-4741-b970-4ed0a3356cce"
+    let drops = "ce0a8011-2c8d-40f2-86e5-d6e1b0c041c0"
+    provide { std.sys.Host } {
+        let cmd = command_for(Options { resume: .Some("abc123"), fork_session: true, resume_session_at: .Some(at.clone()), resume_drops_turn: .Some(drops.clone()) })?
+        assert cmd.contains("--resume-session-at=$at")
+        assert cmd.contains("--resume-drops-turn=$drops")
+        for loose in ["--resume-session-at", "--resume-drops-turn", at.clone(), drops.clone()] { assert !cmd.contains(loose) }
+    }
+}
+
+test "transport: test_build_command_resume_drops_turn_omitted_by_default" {
+    provide { std.sys.Host } {
+        let cmd = command_for(Options { resume: .Some("abc123"), resume_session_at: .Some("x") })?
+        assert cmd.contains("--resume-session-at=x")
+        assert !has_flag(cmd, "--resume-drops-turn")
+    }
+}
+
+test "transport: test_build_command_empty_resume_drops_turn_is_forwarded" {
+    provide { std.sys.Host } {
+        assert command_for(Options { resume: .Some("abc123"), resume_session_at: .Some("x"), resume_drops_turn: .Some("") })?.contains("--resume-drops-turn=")
+    }
+}
+
+test "transport: test_build_command_resume_and_session_id_do_not_inject_flags" {
+    provide { std.sys.Host } {
+        let cmd = command_for(Options { resume: .Some("--evil"), session_id: .Some("-r") })?
+        assert cmd.contains("--resume=--evil")
+        assert cmd.contains("--session-id=-r")
+        for loose in ["--evil", "-r", "--resume", "--session-id"] { assert !cmd.contains(loose) }
+    }
+}
+
+test "transport: test_build_command_with_effort_xhigh" {
+    provide { std.sys.Host } { assert flag_value(command_for(Options { effort: .Some(.Xhigh) })?, "--effort") == "xhigh" }
+}
+
+test "transport: test_build_command_with_system_prompt_string" {
+    provide { std.sys.Host } { assert flag_value(command_for(Options { system_prompt: .Some(.Text("Be helpful")) })?, "--system-prompt") == "Be helpful" }
+}
+
+test "transport: test_build_command_with_system_prompt_preset" {
+    provide { std.sys.Host } {
+        let cmd = command_for(Options { system_prompt: .Some(.ClaudeCode {}) })?
+        assert flag_values(cmd, "--system-prompt").is_empty()
+        assert flag_values(cmd, "--append-system-prompt").is_empty()
+    }
+}
+
+test "transport: test_build_command_with_system_prompt_preset_and_append" {
+    provide { std.sys.Host } {
+        let cmd = command_for(Options { system_prompt: .Some(.ClaudeCode { append: .Some("Be concise.") }) })?
+        assert flag_values(cmd, "--system-prompt").is_empty()
+        assert flag_value(cmd, "--append-system-prompt") == "Be concise."
+    }
+}
+
+test "transport: test_build_command_with_system_prompt_file" {
+    provide { std.sys.Host } {
+        let cmd = command_for(Options { system_prompt: .Some(.File { path: "/path/to/prompt.md" }) })?
+        assert flag_values(cmd, "--system-prompt").is_empty()
+        assert flag_values(cmd, "--append-system-prompt").is_empty()
+        assert flag_value(cmd, "--system-prompt-file") == "/path/to/prompt.md"
+    }
+}
+
+test "transport: test_build_command_with_system_prompt_custom" {
+    provide { std.sys.Host } {
+        for prompt in ["Be helpful", "", "--help"] {
+            let cmd = command_for(Options { system_prompt: .Some(.Custom { prompt: prompt.clone(), snapshot: .Some(false) }) })?
+            assert flag_value(cmd, "--system-prompt") == prompt
+            assert flag_values(cmd, "--append-system-prompt").is_empty()
+            assert !cmd.contains("--system-prompt-snapshot")
+        }
+    }
+}
+
+test "transport: test_build_command_with_options" {
+    provide { std.sys.Host } {
+        let cmd = command_for(Options {
+            allowed_tools: ["Read", "Write"],
+            disallowed_tools: ["Bash"],
+            model: .Some("claude-sonnet-4-5"),
+            permission_mode: .Some(.AcceptEdits),
+            max_turns: .Some(5),
+        })?
+        assert flag_value(cmd, "--allowedTools") == "Read,Write"
+        assert flag_value(cmd, "--disallowedTools") == "Bash"
+        assert flag_value(cmd, "--model") == "claude-sonnet-4-5"
+        assert flag_value(cmd, "--permission-mode") == "acceptEdits"
+        assert flag_value(cmd, "--max-turns") == "5"
+    }
+}
+
+test "transport: test_build_command_with_dont_ask_permission_mode" {
+    provide { std.sys.Host } { assert flag_value(command_for(Options { permission_mode: .Some(.DontAsk) })?, "--permission-mode") == "dontAsk" }
+}
+
+test "transport: test_build_command_with_fallback_model" {
+    provide { std.sys.Host } {
+        let cmd = command_for(Options { model: .Some("opus"), fallback_model: .Some("sonnet") })?
+        assert flag_value(cmd, "--model") == "opus"
+        assert flag_value(cmd, "--fallback-model") == "sonnet"
+    }
+}
+
+test "transport: test_build_command_with_task_budget" {
+    provide { std.sys.Host } { assert flag_value(command_for(Options { task_budget: .Some(100000) })?, "--task-budget") == "100000" }
+}
+
+test "transport: test_build_command_without_task_budget" {
+    provide { std.sys.Host } { assert flag_values(command_for(Options {})?, "--task-budget").is_empty() }
+}
+
+test "transport: test_build_command_with_max_thinking_tokens" {
+    provide { std.sys.Host } { assert flag_value(command_for(Options { max_thinking_tokens: .Some(5000) })?, "--max-thinking-tokens") == "5000" }
+}
+
+test "transport: test_build_command_with_thinking" {
+    let cases: Vec<(Thinking, str, str, str)> = [
+        (.Adaptive {}, "--thinking", "adaptive", "--max-thinking-tokens"),
+        (.Enabled { budget_tokens: 5000 }, "--max-thinking-tokens", "5000", "--thinking"),
+        (.Disabled, "--thinking", "disabled", "--max-thinking-tokens"),
+    ]
+    provide { std.sys.Host } {
+        for (thinking, flag, expected, absent) in cases {
+            let cmd = command_for(Options { thinking: .Some(thinking) })?
+            assert flag_value(cmd, flag) == expected
+            assert flag_values(cmd, absent).is_empty()
+        }
+    }
+}
+
+test "transport: test_build_command_thinking_display_forwarded" {
+    provide { std.sys.Host } {
+        assert flag_value(command_for(Options { thinking: .Some(.Adaptive { display: .Some(.Summarized) }) })?, "--thinking-display") == "summarized"
+        assert flag_value(command_for(Options { thinking: .Some(.Enabled { budget_tokens: 20000, display: .Some(.Omitted) }) })?, "--thinking-display") == "omitted"
+    }
+}
+
+test "transport: test_build_command_thinking_without_display" {
+    provide { std.sys.Host } { assert flag_values(command_for(Options { thinking: .Some(.Adaptive {}) })?, "--thinking-display").is_empty() }
+}
+
+test "transport: test_build_command_thinking_display_with_enabled_budget" {
+    provide { std.sys.Host } {
+        let cmd = command_for(Options { thinking: .Some(.Enabled { budget_tokens: 20000, display: .Some(.Omitted) }) })?
+        assert flag_value(cmd, "--max-thinking-tokens") == "20000"
+        assert flag_value(cmd, "--thinking-display") == "omitted"
+    }
+}
+
+test "transport: test_build_command_thinking_precedence_over_max_thinking_tokens" {
+    provide { std.sys.Host } {
+        let cmd = command_for(Options { thinking: .Some(.Adaptive {}), max_thinking_tokens: .Some(9999) })?
+        assert flag_value(cmd, "--thinking") == "adaptive"
+        assert flag_values(cmd, "--max-thinking-tokens").is_empty()
+    }
+}
+
+test "transport: test_build_command_with_add_dirs" {
+    provide { std.sys.Host } {
+        assert flag_values(command_for(Options { add_dirs: ["/path/to/dir1", "/path/to/dir2"] })?, "--add-dir") == ["/path/to/dir1", "/path/to/dir2"]
+    }
+}
+
+test "transport: test_session_continuation" {
+    provide { std.sys.Host } {
+        let cmd = command_for(Options { continue_conversation: true, resume: .Some("session-123") })?
+        assert cmd.contains("--continue")
+        assert cmd.contains("--resume=session-123")
+    }
+}
+
+test "transport: test_continue_not_forwarded_with_session_store" {
+    provide { std.sys.Host } {
+        let cmd = command_for(Options { session_store: true, continue_conversation: true })?
+        assert !cmd.contains("--continue")
+        assert cmd.contains("--session-mirror")
+    }
+}
+
+test "transport: test_session_id" {
+    provide { std.sys.Host } {
+        assert command_for(Options { session_id: .Some("550e8400-e29b-41d4-a716-446655440000") })?.contains("--session-id=550e8400-e29b-41d4-a716-446655440000")
+    }
+}
+
+test "transport: test_session_id_not_set_by_default" {
+    provide { std.sys.Host } { assert !has_flag(command_for(Options {})?, "--session-id") }
+}
+
+test "transport: test_build_command_with_settings_file" {
+    provide { std.sys.Host } {
+        assert two_argument_value(command_for(Options { settings: .Some("/path/to/settings.json") })?, "--settings") == "/path/to/settings.json"
+    }
+}
+
+test "transport: test_build_command_with_settings_json" {
+    let settings = r#"{"permissions": {"allow": ["Bash(ls:*)"]}}"#
+    provide { std.sys.Host } { assert two_argument_value(command_for(Options { settings: .Some(settings.clone()) })?, "--settings") == settings }
+}
+
+test "transport: test_build_command_setting_sources_omitted_when_not_provided" {
+    provide { std.sys.Host } { assert !has_flag(command_for(Options {})?, "--setting-sources") }
+}
+
+test "transport: test_build_command_setting_sources_empty_list_disables_all" {
+    provide { std.sys.Host } { assert command_for(Options { setting_sources: .Some([]) })?.contains("--setting-sources=") }
+}
+
+test "transport: test_build_command_setting_sources_included_when_provided" {
+    provide { std.sys.Host } { assert command_for(Options { setting_sources: .Some([.User, .Project]) })?.contains("--setting-sources=user,project") }
+}
+
+test "transport: test_build_command_skills_none_leaves_options_untouched" {
+    provide { std.sys.Host } {
+        let cmd = command_for(Options {})?
+        assert flag_values(cmd, "--allowedTools").is_empty()
+        assert !has_flag(cmd, "--setting-sources")
+    }
+}
+
+test "transport: test_build_command_skills_all_enables_skill_tool" {
+    provide { std.sys.Host } {
+        let cmd = command_for(Options { skills: .Some(.All) })?
+        assert flag_value(cmd, "--allowedTools") == "Skill"
+        assert cmd.contains("--setting-sources=user,project")
+    }
+}
+
+test "transport: test_build_command_skills_empty_list_adds_no_skill_entries" {
+    provide { std.sys.Host } {
+        let cmd = command_for(Options { skills: .Some(.Only([])) })?
+        assert flag_values(cmd, "--allowedTools").is_empty()
+        assert cmd.contains("--setting-sources=user,project")
+    }
+}
+
+test "transport: test_build_command_skills_named_list_uses_skill_patterns" {
+    provide { std.sys.Host } {
+        let cmd = command_for(Options { skills: .Some(.Only(["pdf", "docx"])) })?
+        assert flag_value(cmd, "--allowedTools") == "Skill(pdf),Skill(docx)"
+        assert cmd.contains("--setting-sources=user,project")
+    }
+}
+
+test "transport: test_build_command_skills_merges_with_existing_allowed_tools" {
+    provide { std.sys.Host } {
+        assert flag_value(command_for(Options { allowed_tools: ["Read", "Write"], skills: .Some(.Only(["pdf"])) })?, "--allowedTools") == "Read,Write,Skill(pdf)"
+    }
+}
+
+test "transport: test_build_command_skills_preserves_user_setting_sources" {
+    provide { std.sys.Host } { assert command_for(Options { skills: .Some(.All), setting_sources: .Some([.Local]) })?.contains("--setting-sources=local") }
+}
+
+test "transport: test_build_command_skills_does_not_mutate_options" {
+    let options = Options { allowed_tools: ["Read"], skills: .Some(.Only(["pdf"])) }
+    provide { std.sys.Host } { let _ = command_for(options)? }
+    assert options.allowed_tools == ["Read"]
+    assert options.setting_sources.is_none()
+}
+
+test "transport: test_build_command_skills_does_not_duplicate_entries" {
+    provide { std.sys.Host } {
+        assert flag_value(command_for(Options { allowed_tools: ["Skill(pdf)"], skills: .Some(.Only(["pdf"])) })?, "--allowedTools") == "Skill(pdf)"
+    }
+}
+
+/// Whether each of these skill names is refused with this text.
+priv fn refuses_skills(names: Vec<str>, why: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    for name in names {
+        if !command_refusal(Options { skills: .Some(.Only([name.clone()])) }).contains(why) { return false }
+    }
+    true
+}
+
+test "transport: test_build_command_skills_rejects_rule_syntax_delimiters" {
+    provide { std.sys.Host } { assert refuses_skills(["x),Bash(*", "safe),Bash,Skill(dummy", "name,with,commas", "unbalanced(", "unbalanced)", "()"], "Invalid skill name") }
+}
+
+test "transport: test_build_command_skills_rejects_control_characters" {
+    provide { std.sys.Host } { assert refuses_skills(["with\nnewline", "with\ttab", "nul\u{0}byte", "del\u{7f}char"], "Invalid skill name") }
+}
+
+test "transport: test_build_command_skills_rejects_empty_names" {
+    provide { std.sys.Host } { assert refuses_skills(["", " ", "  \t "], "non-empty") }
+}
+
+test "transport: test_build_command_skills_rejects_wildcard_suffix_names" {
+    provide { std.sys.Host } { assert refuses_skills(["pdf:*", "my skill *", ":*"], "wildcard-suffix") }
+}
+
+test "transport: test_build_command_skills_rejects_bare_wildcard" {
+    provide { std.sys.Host } { assert refuses_skills(["*"], "use Skills.All") }
+}
+
+test "transport: test_build_command_skills_rejects_unpaired_trailing_backslash" {
+    provide { std.sys.Host } { assert refuses_skills(["name\\"], "unpaired backslash") }
+}
+
+test "transport: test_build_command_skills_rejects_consecutive_backslashes" {
+    provide { std.sys.Host } { assert refuses_skills(["name\\\\", "name\\\\\\", "mid\\\\dle"], "consecutive backslashes") }
+}
+
+test "transport: test_build_command_skills_rejects_byte_order_marks" {
+    provide { std.sys.Host } { assert refuses_skills(["\u{feff}pdf", "pdf\u{feff}"], "Invalid skill name") }
+}
+
+test "transport: test_build_command_skills_rejects_surrounding_whitespace" {
+    provide { std.sys.Host } { assert refuses_skills([" pdf", "pdf ", "\tpdf", " pdf "], "whitespace") }
+}
+
+test "transport: test_build_command_skills_rejects_leading_slash" {
+    provide { std.sys.Host } { assert refuses_skills(["/pdf", "/myplugin:pdf"], "may not start with") }
+}
+
+test "transport: test_build_command_skills_rejects_c1_control_characters" {
+    provide { std.sys.Host } { assert refuses_skills(["nel\u{85}end", "csi\u{9b}end"], "Invalid skill name") }
+}
+
+test "transport: test_build_command_skills_accepts_ordinary_names" {
+    provide { std.sys.Host } {
+        for name in ["pdf-tools", "my_skill.v2", "myplugin:pdf", "skill with spaces", "dir\\sub", "日本語スキル"] {
+            assert flag_value(command_for(Options { skills: .Some(.Only([name.clone()])) })?, "--allowedTools") == "Skill($name)"
+        }
+    }
+}
+
+priv struct SkillCase {
+    skills: Option<Skills>
+    allowed: Vec<str> = []
+    sources: Option<Vec<SettingSource>> = .None
+    want_tools: Option<str>
+    want_sources: Option<str>
+    want_initialize: Option<Vec<str>>
+}
+
+test "transport: test_skills_option_matrix" {
+    let cases: Vec<SkillCase> = [
+        SkillCase { skills: .None, want_tools: .None, want_sources: .None, want_initialize: .None },
+        SkillCase { skills: .None, allowed: ["Skill", "Read"], sources: .Some([.User, .Project]), want_tools: .Some("Skill,Read"), want_sources: .Some("user,project"), want_initialize: .None },
+        SkillCase { skills: .Some(.All), want_tools: .Some("Skill"), want_sources: .Some("user,project"), want_initialize: .None },
+        SkillCase { skills: .Some(.Only(["pdf", "docx"])), want_tools: .Some("Skill(pdf),Skill(docx)"), want_sources: .Some("user,project"), want_initialize: .Some(["pdf", "docx"]) },
+        SkillCase { skills: .Some(.Only(["pdf"])), sources: .Some([.Project]), want_tools: .Some("Skill(pdf)"), want_sources: .Some("project"), want_initialize: .Some(["pdf"]) },
+        SkillCase { skills: .Some(.Only(["pdf"])), allowed: ["Read", "Bash"], want_tools: .Some("Read,Bash,Skill(pdf)"), want_sources: .Some("user,project"), want_initialize: .Some(["pdf"]) },
+        SkillCase { skills: .Some(.Only([])), want_tools: .None, want_sources: .Some("user,project"), want_initialize: .Some([]) },
+    ]
+    provide { std.sys.Host } {
+        for c in cases {
+            let options = Options { skills: c.skills.clone(), allowed_tools: c.allowed.clone(), setting_sources: c.sources.clone() }
+            let cmd = command_for(options)?
+            assert flag_values(cmd, "--allowedTools") == (if c.want_tools is .Some(t) { [t.clone()] } else { [] })
+            assert flag_values(cmd, "--setting-sources") == (if c.want_sources is .Some(s) { [s.clone()] } else { [] })
+            assert json_strs_field(initialize_request(options), "skills") == c.want_initialize
+        }
+    }
+}
+
+test "transport: test_build_command_with_extra_args" {
+    provide { std.sys.Host } {
+        let cmd = command_for(Options { extra_args: flags([("new-flag", .Some("value")), ("boolean-flag", .None), ("another-option", .Some("test-value"))]) })?
+        assert two_argument_value(cmd, "--new-flag") == "value"
+        assert two_argument_value(cmd, "--another-option") == "test-value"
+        assert two_argument_value(cmd, "--boolean-flag").starts_with("--")
+    }
+}
+
+priv fn one_server(name: str, config: McpServerConfig) -> McpServers {
+    let named: Map<str, McpServerConfig> = Map.new()
+    named.insert(name.clone(), config.clone())
+    .Named(named)
+}
+
+test "transport: test_build_command_with_mcp_servers" {
+    provide { std.sys.Host } {
+        let cmd = command_for(Options { mcp_servers: one_server("test-server", .Stdio { command: "/path/to/server", args: ["--option", "value"] }) })?
+        assert same_json(value(two_argument_value(cmd, "--mcp-config"))?, r#"{"mcpServers":{"test-server":{"type":"stdio","command":"/path/to/server","args":["--option","value"]}}}"#)?
+    }
+}
+
+test "transport: test_build_command_with_mcp_servers_as_file_path" {
+    provide { std.sys.Host } {
+        assert two_argument_value(command_for(Options { mcp_servers: .Config("/path/to/mcp-config.json") })?, "--mcp-config") == "/path/to/mcp-config.json"
+    }
+}
+
+test "transport: test_build_command_with_mcp_servers_as_json_string" {
+    let config = r#"{"mcpServers": {"server": {"type": "stdio", "command": "test"}}}"#
+    provide { std.sys.Host } { assert two_argument_value(command_for(Options { mcp_servers: .Config(config.clone()) })?, "--mcp-config") == config }
+}
+
+test "transport: test_build_command_mcp_servers_dict_with_env_and_headers" {
+    let named: Map<str, McpServerConfig> = Map.new()
+    named.insert("stdio-server", .Stdio { command: "/path/to/server", env: str_map([("SERVER_MODE", "--verbose")]) })
+    named.insert("http-server", .Http { url: "https://example.com/mcp", headers: str_map([("X-Server-Mode", "--verbose")]) })
+    provide { std.sys.Host } {
+        let cmd = command_for(Options { mcp_servers: .Named(named) })?
+        let config = two_argument_value(cmd, "--mcp-config")
+        assert config.starts_with("{")
+        assert same_json(value(config)?, r#"{"mcpServers":{"stdio-server":{"type":"stdio","command":"/path/to/server","env":{"SERVER_MODE":"--verbose"}},"http-server":{"type":"http","url":"https://example.com/mcp","headers":{"X-Server-Mode":"--verbose"}}}}"#)?
+        for marker in ["SERVER_MODE", "X-Server-Mode"] {
+            let holding: Vec<str> = [arg.clone() for arg in cmd if arg.contains(marker)]
+            assert holding == [config.clone()]
+        }
+    }
+}
+
+test "transport: test_build_command_with_tools_array" {
+    provide { std.sys.Host } { assert flag_value(command_for(Options { tools: .Some(.Only(["Read", "Edit", "Bash"])) })?, "--tools") == "Read,Edit,Bash" }
+}
+
+test "transport: test_build_command_with_tools_empty_array" {
+    provide { std.sys.Host } { assert flag_value(command_for(Options { tools: .Some(.Only([])) })?, "--tools") == "" }
+}
+
+test "transport: test_build_command_with_tools_preset" {
+    provide { std.sys.Host } { assert flag_value(command_for(Options { tools: .Some(.ClaudeCode) })?, "--tools") == "default" }
+}
+
+test "transport: test_build_command_without_tools" {
+    provide { std.sys.Host } { assert flag_values(command_for(Options {})?, "--tools").is_empty() }
+}
+
+priv fn one_agent(name: str, prompt: str) -> Option<Map<str, AgentDefinition>> {
+    let agents: Map<str, AgentDefinition> = Map.new()
+    agents.insert(name.clone(), AgentDefinition { description: "A test agent", prompt: prompt.clone() })
+    .Some(agents)
+}
+
+test "transport: test_build_command_agents_always_via_initialize" {
+    provide { std.sys.Host } {
+        let options = Options { agents: one_agent("test-agent", "You are a test agent") }
+        let cmd = command_for(options)?
+        assert !cmd.contains("--agents")
+        assert cmd.contains("--input-format")
+        assert cmd.contains("stream-json")
+        assert dig(initialize_request(options), "agents.test-agent.prompt") == json_str("You are a test agent")
+    }
+}
+
+test "transport: test_build_command_always_uses_streaming" {
+    provide { std.sys.Host } {
+        let cmd = command_for(Options {})?
+        assert two_argument_value(cmd, "--input-format") == "stream-json"
+        assert !cmd.contains("--print")
+    }
+}
+
+test "transport: test_build_command_large_agents_work" {
+    provide { std.sys.Host } {
+        let cmd = command_for(Options { agents: one_agent("large-agent", std.text.repeat("x", 50_000)) })?
+        assert !cmd.contains("--agents")
+        assert !std.text.join(cmd, " ").contains("@")
+    }
+}
+
+test "transport: test_dash_leading_value_uses_equals_form" {
+    provide { std.sys.Host } {
+        let cmd = command_for(Options { extra_args: flags([("future-flag", .Some("--evil"))]) })?
+        assert cmd.contains("--future-flag=--evil")
+        assert !cmd.contains("--evil")
+        assert !cmd.contains("--future-flag")
+    }
+}
+
+test "transport: test_ordinary_value_keeps_two_token_form" {
+    provide { std.sys.Host } {
+        let cmd = command_for(Options { extra_args: flags([("future-flag", .Some("plain")), ("bool-flag", .None)]) })?
+        assert two_argument_value(cmd, "--future-flag") == "plain"
+        assert cmd.contains("--bool-flag")
+    }
+}
+
+/// Options with `v` in each option that takes free text, and the flag it goes to. The rest of
+/// upstream's list is enums here, which can't hold other text.
+priv fn text_options(v: str) -> Vec<(Options, str)> {
+    [
+        (Options { system_prompt: .Some(.Text(v.clone())) }, "--system-prompt"),
+        (Options { system_prompt: .Some(.Custom { prompt: v.clone() }) }, "--system-prompt"),
+        (Options { system_prompt: .Some(.ClaudeCode { append: .Some(v.clone()) }) }, "--append-system-prompt"),
+        (Options { system_prompt: .Some(.File { path: v.clone() }) }, "--system-prompt-file"),
+        (Options { tools: .Some(.Only([v.clone()])) }, "--tools"),
+        (Options { allowed_tools: [v.clone()] }, "--allowedTools"),
+        (Options { disallowed_tools: [v.clone()] }, "--disallowedTools"),
+        (Options { model: .Some(v.clone()) }, "--model"),
+        (Options { fallback_model: .Some(v.clone()) }, "--fallback-model"),
+        (Options { betas: [v.clone()] }, "--betas"),
+        (Options { permission_prompt_tool_name: .Some(v.clone()) }, "--permission-prompt-tool"),
+        (Options { add_dirs: [v.clone()] }, "--add-dir"),
+        (Options { mcp_servers: .Config(v.clone()) }, "--mcp-config"),
+        (Options { plugins: [v.clone()] }, "--plugin-dir"),
+        (Options { resume: .Some(v.clone()) }, "--resume"),
+        (Options { session_id: .Some(v.clone()) }, "--session-id"),
+        (Options { resume: .Some("abc"), resume_session_at: .Some(v.clone()) }, "--resume-session-at"),
+        (Options { resume: .Some("abc"), resume_drops_turn: .Some(v.clone()) }, "--resume-drops-turn"),
+        (Options { extra_args: flags([("future-flag", .Some(v.clone()))]) }, "--future-flag"),
+    ]
+}
+
+priv fn dash_leading() -> Vec<str> { ["--help", "-p", "--version", "--model=other-model"] }
+
+test "transport: test_value_is_attached_to_its_flag" {
+    provide { std.sys.Host } {
+        for v in dash_leading() {
+            for (options, flag) in text_options(v) {
+                let cmd = command_for(options)?
+                assert flag_value(cmd, flag) == v
+                assert !cmd.contains(v)
+            }
+        }
+    }
+}
+
+test "transport: test_every_value_is_attached_when_all_options_are_set" {
+    let v = "--help"
+    let options = Options {
+        system_prompt: .Some(.Text(v.clone())),
+        tools: .Some(.Only([v.clone()])),
+        allowed_tools: [v.clone()],
+        disallowed_tools: [v.clone()],
+        max_turns: .Some(3),
+        max_budget_usd: .Some(1.5),
+        task_budget: .Some(1000),
+        model: .Some(v.clone()),
+        fallback_model: .Some(v.clone()),
+        betas: [v.clone()],
+        permission_prompt_tool_name: .Some(v.clone()),
+        permission_mode: .Some(.Plan),
+        resume: .Some(v.clone()),
+        session_id: .Some(v.clone()),
+        settings: .Some(v.clone()),
+        add_dirs: [v.clone(), v.clone()],
+        mcp_servers: .Config(v.clone()),
+        resume_session_at: .Some(v.clone()),
+        resume_drops_turn: .Some(v.clone()),
+        setting_sources: .Some([.User]),
+        plugins: [v.clone()],
+        extra_args: flags([("future-flag", .Some(v.clone())), ("bool-flag", .None)]),
+        thinking: .Some(.Enabled { budget_tokens: 2000, display: .Some(.Omitted) }),
+        effort: .Some(.High),
+        output_format: .Some(value(r#"{"type":"json_schema","schema":{"type":"object"}}"#)?),
+    }
+    provide { std.sys.Host } {
+        let args = command_for(options)?
+        let _ = args.remove(0)?
+        assert !args.contains(v)
+        let standalone: Vec<str> = [a.clone() for a in args if !a.starts_with("--")]
+        assert standalone == ["stream-json", "./$v", "stream-json"]
+        assert two_argument_value(args, "--output-format") == "stream-json"
+        assert two_argument_value(args, "--input-format") == "stream-json"
+        assert two_argument_value(args, "--settings") == "./$v"
+        let attached: Vec<str> = [a.split("=")[0].clone() for a in args if a.contains("=")]
+        let expected = [
+            "--system-prompt", "--tools", "--allowedTools", "--disallowedTools", "--max-turns", "--max-budget-usd", "--task-budget", "--model",
+            "--fallback-model", "--betas", "--permission-prompt-tool", "--permission-mode", "--resume", "--session-id", "--add-dir", "--add-dir",
+            "--mcp-config", "--resume-session-at", "--resume-drops-turn", "--setting-sources", "--plugin-dir", "--future-flag",
+            "--max-thinking-tokens", "--thinking-display", "--effort", "--json-schema",
+        ]
+        attached.sort()
+        expected.sort()
+        assert attached == expected
+        assert flag_value(args, "--max-budget-usd") == "1.5"
+    }
+}
+
+test "transport: test_options_left_unset_send_no_value" {
+    provide { std.sys.Host } {
+        let cmd = command_for(Options { extra_args: flags([("bool-flag", .None)]) })?
+        assert !std.text.join(cmd, " ").contains("None")
+        assert cmd.contains("--bool-flag")
+    }
+}
+
+test "transport: test_value_follows_the_flag" {
+    provide { std.sys.Host } {
+        for settings in [r#"{"permissions": {"deny": ["Bash"]}}"#, "/path/to/settings.json", "relative/settings.json"] {
+            assert two_argument_value(command_for(Options { settings: .Some(settings.clone()) })?, "--settings") == settings
+        }
+    }
+}
+
+test "transport: test_merged_sandbox_settings_follow_the_flag" {
+    provide { std.sys.Host } {
+        let cmd = command_for(Options { sandbox: .Some(SandboxSettings { enabled: .Some(true) }.to_json()) })?
+        assert same_json(value(two_argument_value(cmd, "--settings"))?, r#"{"sandbox":{"enabled":true}}"#)?
+    }
+}
+
+test "transport: test_dash_leading_path_gets_a_dot_slash_prefix" {
+    let paths = dash_leading()
+    paths.push("-settings.json")
+    provide { std.sys.Host } {
+        for path in paths {
+            let cmd = command_for(Options { settings: .Some(path.clone()) })?
+            assert two_argument_value(cmd, "--settings") == "./$path"
+            assert !cmd.contains(path)
+        }
+    }
+}
+
+test "transport: test_ordinary_values_are_attached_except_two_argument_options" {
+    let settings = r#"{"permissions": {"deny": ["Bash"]}}"#
+    let options = Options {
+        system_prompt: .Some(.Text("You are helpful.")),
+        tools: .Some(.Only(["Read", "Bash"])),
+        allowed_tools: ["Read"],
+        disallowed_tools: ["Bash"],
+        max_turns: .Some(3),
+        model: .Some("claude-sonnet-4-5"),
+        fallback_model: .Some("claude-haiku-4-5"),
+        permission_mode: .Some(.Default),
+        settings: .Some(settings.clone()),
+        add_dirs: ["/tmp/a", "/tmp/b"],
+        mcp_servers: one_server("server", .Stdio { command: "/path/to/server" }),
+        setting_sources: .Some([.User, .Project]),
+        extra_args: flags([("future-flag", .Some("plain")), ("bool-flag", .None)]),
+        effort: .Some(.High),
+    }
+    provide { std.sys.Host } {
+        let cmd = command_for(options)?
+        let config = two_argument_value(cmd, "--mcp-config")
+        let standalone: Vec<str> = [cmd[i].clone() for i in 1..cmd.len() if !cmd[i].starts_with("--")]
+        assert standalone == ["stream-json", settings.clone(), config.clone(), "plain", "stream-json"]
+        assert two_argument_value(cmd, "--settings") == settings
+        assert same_json(value(config)?, r#"{"mcpServers":{"server":{"type":"stdio","command":"/path/to/server"}}}"#)?
+        assert two_argument_value(cmd, "--future-flag") == "plain"
+        assert flag_value(cmd, "--model") == "claude-sonnet-4-5"
+        assert flag_values(cmd, "--add-dir") == ["/tmp/a", "/tmp/b"]
+        assert flag_value(cmd, "--setting-sources") == "user,project"
+    }
+}
+
+test "transport: test_bad_resume_values_raise_on_windows" {
+    provide { std.sys.Host } {
+        for v in ["x&calc", "x|whoami", "x<in", "x>out", "x^y", "x%PATH%y", "x!VAR!y", "x\"y", "x\ny", "x\ry"] {
+            assert command_refusal(Options { resume: .Some(v.clone()) }, .Windows).contains("unsafe")
+        }
+    }
+}
+
+test "transport: test_bad_session_id_raises_on_windows" {
+    provide { std.sys.Host } { assert command_refusal(Options { session_id: .Some("x&ver") }, .Windows).contains("session_id") }
+}
+
+test "transport: test_bad_truncating_resume_values_raise_on_windows" {
+    provide { std.sys.Host } {
+        assert command_refusal(Options { resume: .Some("abc"), resume_session_at: .Some("x&calc") }, .Windows).contains("resume_session_at")
+        assert command_refusal(Options { resume: .Some("abc"), resume_drops_turn: .Some("x&calc") }, .Windows).contains("resume_drops_turn")
+    }
+}
+
+test "transport: test_ordinary_title_is_accepted_on_windows" {
+    let title = "My project - daily notes (v2) #3"
+    provide { std.sys.Host } { assert command_for(Options { resume: .Some(title.clone()) }, .Windows)?.contains("--resume=$title") }
+}
+
+test "transport: test_posix_allows_metacharacters" {
+    provide { std.sys.Host } {
+        let cmd = command_for(Options { resume: .Some("title & % | notes"), session_id: .Some("a>b") })?
+        assert cmd.contains("--resume=title & % | notes")
+        assert cmd.contains("--session-id=a>b")
+    }
+}

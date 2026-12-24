@@ -1,0 +1,265 @@
+namespace claude_agents
+
+/// Which hooks run for an event, and what happens when one fails.
+@derive(Eq, Show)
+pub struct HookMatcher {
+    /// What the event must match, such as the tool names `Bash` or `Write|Edit`; everything when
+    /// left out.
+    pub matcher: Option<str> = .None
+    /// The names `Callbacks.hook` is called with, one call each.
+    pub hooks: Vec<str> = []
+    /// Seconds each hook of this matcher may take; the CLI's default is 60.
+    pub timeout: Option<f64> = .None
+    /// What a hook that fails, or answers something the CLI rejects, does to the action. The CLI
+    /// treats it as no decision unless this is `.Block`, and `.Block` needs a CLI that supports it.
+    /// Stop, SubagentStop, TaskCompleted and TeammateIdle ignore it.
+    pub on_failure: Option<HookFailure> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum HookFailure { Continue, Block }
+
+/// What a hook is told. The typed event is in `event`, and everything the CLI sent is in `data`.
+@derive(Eq)
+pub struct HookInput {
+    pub hook_event_name: str
+    pub session_id: str
+    pub transcript_path: str
+    pub cwd: str
+    pub permission_mode: Option<str>
+    /// The user prompt being processed.
+    pub prompt_id: Option<str>
+    /// The reasoning effort in use, such as `low` or `max`.
+    pub effort: Option<str>
+    /// The subagent the event comes from; it tells parallel subagents apart.
+    pub agent_id: Option<str>
+    pub agent_type: Option<str>
+    pub event: HookInput.Event
+    pub data: std.json.Value
+}
+
+@derive(Eq)
+pub enum HookInput.Event {
+    PreToolUse { tool_name: str, tool_input: std.json.Value, tool_use_id: str }
+    PostToolUse { tool_name: str, tool_input: std.json.Value, tool_response: std.json.Value, tool_use_id: str, duration_ms: Option<i64> }
+    PostToolUseFailure { tool_name: str, tool_input: std.json.Value, tool_use_id: str, error: str, is_interrupt: Option<bool>, duration_ms: Option<i64> }
+    UserPromptSubmit { prompt: str }
+    Stop { stop_hook_active: bool, last_assistant_message: Option<str>, background_tasks: Option<Vec<BackgroundTaskSummary>>, session_crons: Option<Vec<SessionCronSummary>> }
+    SubagentStop { stop_hook_active: bool, agent_transcript_path: str, last_assistant_message: Option<str>, background_tasks: Option<Vec<BackgroundTaskSummary>>, session_crons: Option<Vec<SessionCronSummary>> }
+    PreCompact { trigger: str, custom_instructions: Option<str> }
+    Notification { message: str, title: Option<str>, notification_type: str }
+    SubagentStart
+    PermissionRequest { tool_name: str, tool_input: std.json.Value, permission_suggestions: Option<Vec<PermissionUpdate>> }
+    /// An event this version doesn't know; read `HookInput.data`.
+    Other
+}
+
+/// Background work still running when a turn stops. `description` and `command` are cut at 1000
+/// characters.
+@derive(Eq)
+pub struct BackgroundTaskSummary {
+    pub id: str
+    /// `shell`, `subagent`, `monitor`, `workflow` or something newer.
+    pub kind: str
+    pub status: str
+    pub description: str
+    pub command: Option<str>
+    pub agent_type: Option<str>
+    pub server: Option<str>
+    pub tool: Option<str>
+    pub name: Option<str>
+}
+
+/// A scheduled wakeup of the session.
+@derive(Eq)
+pub struct SessionCronSummary {
+    pub id: str
+    /// A cron expression, such as `0 9 * * 1-5`.
+    pub schedule: str
+    pub recurring: bool
+    pub prompt: str
+}
+
+pub fn HookInput.from_json(v: std.json.Value) -> HookInput {
+    let name = json_str_field(v, "hook_event_name") ?? ""
+    HookInput {
+        session_id: text_at(v, "session_id"),
+        transcript_path: text_at(v, "transcript_path"),
+        cwd: text_at(v, "cwd"),
+        permission_mode: json_str_field(v, "permission_mode"),
+        prompt_id: json_str_field(v, "prompt_id"),
+        effort: json_field(v, "effort").and_then({ move e => json_str_field(e, "level") }),
+        agent_id: json_str_field(v, "agent_id"),
+        agent_type: json_str_field(v, "agent_type"),
+        event: hook_event(name, v),
+        hook_event_name: name,
+        data: v.clone(),
+    }
+}
+
+priv fn text_at(v: std.json.Value, key: str) -> str { json_str_field(v, key) ?? "" }
+
+priv fn value_at(v: std.json.Value, key: str) -> std.json.Value { json_field(v, key) ?? .Null }
+
+priv fn hook_event(name: str, v: std.json.Value) -> HookInput.Event {
+    match name {
+        "PreToolUse" => .PreToolUse { tool_name: text_at(v, "tool_name"), tool_input: value_at(v, "tool_input"), tool_use_id: text_at(v, "tool_use_id") },
+        "PostToolUse" => .PostToolUse {
+            tool_name: text_at(v, "tool_name"),
+            tool_input: value_at(v, "tool_input"),
+            tool_response: value_at(v, "tool_response"),
+            tool_use_id: text_at(v, "tool_use_id"),
+            duration_ms: json_i64_field(v, "duration_ms"),
+        },
+        "PostToolUseFailure" => .PostToolUseFailure {
+            tool_name: text_at(v, "tool_name"),
+            tool_input: value_at(v, "tool_input"),
+            tool_use_id: text_at(v, "tool_use_id"),
+            error: text_at(v, "error"),
+            is_interrupt: json_bool_field(v, "is_interrupt"),
+            duration_ms: json_i64_field(v, "duration_ms"),
+        },
+        "UserPromptSubmit" => .UserPromptSubmit { prompt: text_at(v, "prompt") },
+        "Stop" => .Stop {
+            stop_hook_active: json_bool_field(v, "stop_hook_active") ?? false,
+            last_assistant_message: json_str_field(v, "last_assistant_message"),
+            background_tasks: background_tasks(v),
+            session_crons: session_crons(v),
+        },
+        "SubagentStop" => .SubagentStop {
+            stop_hook_active: json_bool_field(v, "stop_hook_active") ?? false,
+            agent_transcript_path: text_at(v, "agent_transcript_path"),
+            last_assistant_message: json_str_field(v, "last_assistant_message"),
+            background_tasks: background_tasks(v),
+            session_crons: session_crons(v),
+        },
+        "PreCompact" => .PreCompact { trigger: text_at(v, "trigger"), custom_instructions: json_str_field(v, "custom_instructions") },
+        "Notification" => .Notification { message: text_at(v, "message"), title: json_str_field(v, "title"), notification_type: text_at(v, "notification_type") },
+        "SubagentStart" => .SubagentStart,
+        "PermissionRequest" => .PermissionRequest {
+            tool_name: text_at(v, "tool_name"),
+            tool_input: value_at(v, "tool_input"),
+            permission_suggestions: json_field(v, "permission_suggestions").map({ move s => [PermissionUpdate.from_json(one) for one in json_items(s)] }),
+        },
+        _ => .Other,
+    }
+}
+
+priv fn background_tasks(v: std.json.Value) -> Option<Vec<BackgroundTaskSummary>> {
+    let tasks = json_field(v, "background_tasks")?
+    .Some([BackgroundTaskSummary {
+        id: text_at(t, "id"),
+        kind: text_at(t, "type"),
+        status: text_at(t, "status"),
+        description: text_at(t, "description"),
+        command: json_str_field(t, "command"),
+        agent_type: json_str_field(t, "agent_type"),
+        server: json_str_field(t, "server"),
+        tool: json_str_field(t, "tool"),
+        name: json_str_field(t, "name"),
+    } for t in json_items(tasks)])
+}
+
+priv fn session_crons(v: std.json.Value) -> Option<Vec<SessionCronSummary>> {
+    let crons = json_field(v, "session_crons")?
+    .Some([SessionCronSummary {
+        id: text_at(c, "id"),
+        schedule: text_at(c, "schedule"),
+        recurring: json_bool_field(c, "recurring") ?? false,
+        prompt: text_at(c, "prompt"),
+    } for c in json_items(crons)])
+}
+
+/// What a hook answers. `HookOutput {}` has no opinion.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct HookOutput {
+    /// `false` stops Claude after this hook.
+    @std.Json(rename: "continue", omit_empty: true) pub proceed: Option<bool> = .None
+    @std.Json(omit_empty: true) pub suppress_output: Option<bool> = .None
+    /// Shown when `proceed` is `false`.
+    @std.Json(omit_empty: true) pub stop_reason: Option<str> = .None
+    /// `block` blocks the action.
+    @std.Json(omit_empty: true) pub decision: Option<str> = .None
+    /// A warning for the user.
+    @std.Json(omit_empty: true) pub system_message: Option<str> = .None
+    /// Tells Claude why.
+    @std.Json(omit_empty: true) pub reason: Option<str> = .None
+    @std.Json(omit_empty: true) pub hook_specific_output: Option<HookSpecificOutput> = .None
+    /// Lets the hook go on in the background. The CLI then reads nothing else but `async_timeout`.
+    @std.Json(rename: "async", omit_empty: true) pub in_background: Option<bool> = .None
+    /// Milliseconds.
+    @std.Json(omit_empty: true) pub async_timeout: Option<i64> = .None
+}
+
+/// The part of a hook's answer that depends on its event.
+@derive(Eq, std.Json)
+@std.Json(tag: "hookEventName")
+pub enum HookSpecificOutput {
+    PreToolUse {
+        /// `allow`, `deny`, `ask` or `defer`.
+        @std.Json(rename: "permissionDecision", omit_empty: true) permission_decision: Option<str> = .None
+        @std.Json(rename: "permissionDecisionReason", omit_empty: true) permission_decision_reason: Option<str> = .None
+        @std.Json(rename: "updatedInput", omit_empty: true) updated_input: Option<std.json.Value> = .None
+        @std.Json(rename: "additionalContext", omit_empty: true) additional_context: Option<str> = .None
+    }
+    PostToolUse {
+        @std.Json(rename: "additionalContext", omit_empty: true) additional_context: Option<str> = .None
+        /// Replaces what the model sees. For built-in tools it must have the tool's own shape.
+        @std.Json(rename: "updatedToolOutput", omit_empty: true) updated_tool_output: Option<std.json.Value> = .None
+        /// MCP tools only; prefer `updated_tool_output`.
+        @std.Json(rename: "updatedMCPToolOutput", omit_empty: true) updated_mcp_tool_output: Option<std.json.Value> = .None
+    }
+    PostToolUseFailure { @std.Json(rename: "additionalContext", omit_empty: true) additional_context: Option<str> = .None }
+    UserPromptSubmit {
+        @std.Json(rename: "additionalContext", omit_empty: true) additional_context: Option<str> = .None
+        @std.Json(rename: "sessionTitle", omit_empty: true) session_title: Option<str> = .None
+        /// Leaves the prompt out of the block message.
+        @std.Json(rename: "suppressOriginalPrompt", omit_empty: true) suppress_original_prompt: Option<bool> = .None
+    }
+    UserPromptExpansion {
+        @std.Json(rename: "additionalContext", omit_empty: true) additional_context: Option<str> = .None
+        @std.Json(rename: "suppressOriginalPrompt", omit_empty: true) suppress_original_prompt: Option<bool> = .None
+    }
+    SessionStart {
+        @std.Json(rename: "additionalContext", omit_empty: true) additional_context: Option<str> = .None
+        @std.Json(rename: "initialUserMessage", omit_empty: true) initial_user_message: Option<str> = .None
+        /// Ignored when the session starts from `clear` or `compact`.
+        @std.Json(rename: "sessionTitle", omit_empty: true) session_title: Option<str> = .None
+        /// Absolute paths to watch for `FileChanged`.
+        @std.Json(rename: "watchPaths", omit_empty: true) watch_paths: Option<Vec<str>> = .None
+        /// Looks for skills again, so ones this hook installed are found.
+        @std.Json(rename: "reloadSkills", omit_empty: true) reload_skills: Option<bool> = .None
+    }
+    Notification { @std.Json(rename: "additionalContext", omit_empty: true) additional_context: Option<str> = .None }
+    SubagentStart { @std.Json(rename: "additionalContext", omit_empty: true) additional_context: Option<str> = .None }
+    PermissionRequest { decision: std.json.Value }
+    PostToolBatch { @std.Json(rename: "additionalContext", omit_empty: true) additional_context: Option<str> = .None }
+    /// The context is feedback, not an error: the conversation goes on so the model can act on it.
+    Stop { @std.Json(rename: "additionalContext", omit_empty: true) additional_context: Option<str> = .None }
+    SubagentStop { @std.Json(rename: "additionalContext", omit_empty: true) additional_context: Option<str> = .None }
+    /// `retry` tells the model it may try the denied call again.
+    PermissionDenied { @std.Json(omit_empty: true) retry: Option<bool> = .None }
+    PreModelSwitch {
+        /// `allow`, `deny`, or `ask`, which refuses outside an interactive session.
+        @std.Json(rename: "permissionDecision", omit_empty: true) permission_decision: Option<str> = .None
+        @std.Json(rename: "permissionDecisionReason", omit_empty: true) permission_decision_reason: Option<str> = .None
+    }
+    PostModelSwitch { @std.Json(rename: "additionalContext", omit_empty: true) additional_context: Option<str> = .None }
+    /// Answers an MCP elicitation. `action` is `accept`, `decline` or `cancel`; `content` counts
+    /// only for `accept`.
+    Elicitation { @std.Json(omit_empty: true) action: Option<str> = .None, @std.Json(omit_empty: true) content: Option<std.json.Value> = .None }
+    /// Changes the answer to an elicitation before the server gets it.
+    ElicitationResult { @std.Json(omit_empty: true) action: Option<str> = .None, @std.Json(omit_empty: true) content: Option<std.json.Value> = .None }
+    /// Replaces the paths watched for `FileChanged`.
+    CwdChanged { @std.Json(rename: "watchPaths", omit_empty: true) watch_paths: Option<Vec<str>> = .None }
+    FileChanged { @std.Json(rename: "watchPaths", omit_empty: true) watch_paths: Option<Vec<str>> = .None }
+    WorktreeCreate { @std.Json(rename: "worktreePath") worktree_path: str }
+    /// Changes the text on screen only.
+    MessageDisplay { @std.Json(rename: "displayContent", omit_empty: true) display_content: Option<str> = .None }
+}
+
+/// The answer as the CLI wants it.
+pub fn HookOutput.to_json(o: HookOutput) -> std.json.Value {
+    std.json.Value.parse(std.json.encode(o)) ?? json_empty_object()
+}

@@ -1,0 +1,12 @@
+/// Lists the ten latest sessions on this computer. Only reads files.
+///
+/// `blood run examples.recent_sessions.main`
+namespace examples.recent_sessions
+
+pub fn main() {
+    provide { std.sys.Host, claude_agents.Worktrees.Git } {
+        for session in claude_agents.list_sessions(.None, .Some(10)) {
+            std.sys.Stdio.write_out("${session.session_id}  ${session.summary}\n") ?? ()
+        }
+    }
+}

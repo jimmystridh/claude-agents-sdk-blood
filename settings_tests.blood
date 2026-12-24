@@ -1,0 +1,742 @@
+namespace claude_agents
+
+/// The JSON sent with `--settings` for these options.
+priv fn sent_settings(options: Options, flavor: std.path.PathFlavor = .Posix) -> std.json.Value needs { std.sys.Fs, std.sys.Env } fails { Error, std.json.Bad } {
+    value(two_argument_value(command_for(options, flavor)?, "--settings"))?
+}
+
+/// The sandbox sent when the settings hold `inline` and the option is `option`.
+priv fn merged_sandbox(inline: str, option: str) -> std.json.Value needs { std.sys.Fs, std.sys.Env } fails { Error, std.json.Bad } {
+    let settings = r#"{"sandbox":INLINE}"#.replace("INLINE", inline)
+    dig(sent_settings(Options { settings: .Some(settings), sandbox: .Some(value(option)?) })?, "sandbox")
+}
+
+priv fn sandbox_only(option: str) -> std.json.Value needs { std.sys.Fs, std.sys.Env } fails { Error, std.json.Bad } {
+    sent_settings(Options { sandbox: .Some(value(option)?) })?
+}
+
+test "transport: test_build_command_with_sandbox_only" {
+    let sandbox = SandboxSettings {
+        enabled: .Some(true),
+        auto_allow_bash_if_sandboxed: .Some(true),
+        network: .Some(SandboxSettings.Network { allow_local_binding: .Some(true), allow_unix_sockets: .Some(["/var/run/docker.sock"]) }),
+    }
+    provide { std.sys.Host } {
+        assert same_json(
+            sent_settings(Options { sandbox: .Some(sandbox.to_json()) })?,
+            r#"{"sandbox":{"enabled":true,"autoAllowBashIfSandboxed":true,"network":{"allowLocalBinding":true,"allowUnixSockets":["/var/run/docker.sock"]}}}"#,
+        )?
+    }
+}
+
+test "transport: test_build_command_with_sandbox_and_settings_json" {
+    let settings = r#"{"permissions": {"allow": ["Bash(ls:*)"]}, "verbose": true}"#
+    let sandbox = SandboxSettings { enabled: .Some(true), excluded_commands: .Some(["git", "docker"]) }
+    provide { std.sys.Host } {
+        assert same_json(
+            sent_settings(Options { settings: .Some(settings), sandbox: .Some(sandbox.to_json()) })?,
+            r#"{"permissions":{"allow":["Bash(ls:*)"]},"verbose":true,"sandbox":{"enabled":true,"excludedCommands":["git","docker"]}}"#,
+        )?
+    }
+}
+
+test "transport: test_build_command_with_settings_file_and_no_sandbox" {
+    provide { std.sys.Host } {
+        assert two_argument_value(command_for(Options { settings: .Some("/path/to/settings.json") })?, "--settings") == "/path/to/settings.json"
+    }
+}
+
+test "transport: test_build_command_sandbox_reads_relative_settings_from_cwd" {
+    provide { std.sys.Host } {
+        with_folder { folder => {
+            std.sys.write_text("$folder/settings.json", r#"{"permissions":{"deny":["Bash"]}}"#)?
+            let sent = sent_settings(Options { settings: .Some("settings.json"), sandbox: .Some(value(r#"{"enabled":true}"#)?), cwd: .Some(folder.clone()) })?
+            assert dig(sent, "permissions.deny") == value(r#"["Bash"]"#)?
+            assert dig(sent, "sandbox.enabled") == value("true")?
+        } }?
+    }
+}
+
+test "transport: test_build_command_sandbox_reads_absolute_settings_path" {
+    provide { std.sys.Host } {
+        with_folder { folder => {
+            std.sys.write_text("$folder/settings.json", r#"{"permissions":{"deny":["Bash"]}}"#)?
+            let sent = sent_settings(Options { settings: .Some("$folder/settings.json"), sandbox: .Some(value(r#"{"enabled":true}"#)?), cwd: .Some("$folder/elsewhere") })?
+            assert dig(sent, "permissions.deny") == value(r#"["Bash"]"#)?
+        } }?
+    }
+}
+
+test "transport: test_build_command_sandbox_relative_settings_without_cwd" {
+    provide { std.sys.Host } {
+        with_folder { folder => {
+            std.sys.write_text("$folder/settings.json", r#"{"model":"m"}"#)?
+            let relative = from_working_directory("$folder/settings.json")?
+            assert !relative.starts_with("/")
+            assert dig(sent_settings(Options { settings: .Some(relative), sandbox: .Some(value(r#"{"enabled":true}"#)?) })?, "model") == json_str("m")
+        } }?
+    }
+}
+
+test "transport: test_build_command_sandbox_unloadable_settings_raise" {
+    let cases: Vec<(str, Option<str>)> = [
+        ("missing.json", .None),
+        (".", .None),
+        ("settings.json", .Some("{not json")),
+        ("settings.json", .Some("[1, 2]")),
+        (r#"{"env": {"KEY": "secret-value",}}"#, .None),
+        (r#"{"env": {"KEY": "secret-value"}};"#, .None),
+        (r#"[{"env": {"KEY": "secret-value"}}]"#, .None),
+    ]
+    provide { std.sys.Host } {
+        for (settings, contents) in cases {
+            with_folder { folder => {
+                if contents is .Some(text) { std.sys.write_text("$folder/$settings", text)? }
+                let sent = try command_for(Options { settings: .Some(settings.clone()), sandbox: .Some(value(r#"{"enabled":true}"#)?), cwd: .Some(folder.clone()) })
+                assert sent is .Err(.Connection { .. })
+                assert text_of_failure(sent).contains("settings")
+                assert !text_of_failure(sent).contains("secret-value")
+            } }?
+        }
+    }
+}
+
+test "transport: test_build_command_sandbox_reads_settings_file_with_bom" {
+    provide { std.sys.Host } {
+        with_folder { folder => {
+            std.sys.write_text("$folder/settings.json", "\u{feff}{\"permissions\": {\"deny\": [\"Bash\"]}}")?
+            let sent = sent_settings(Options { settings: .Some("settings.json"), sandbox: .Some(value(r#"{"enabled":true}"#)?), cwd: .Some(folder.clone()) })?
+            assert dig(sent, "permissions.deny") == value(r#"["Bash"]"#)?
+        } }?
+    }
+}
+
+test "transport: test_build_command_sandbox_minimal" {
+    provide { std.sys.Host } {
+        assert same_json(sent_settings(Options { sandbox: .Some(SandboxSettings { enabled: .Some(true) }.to_json()) })?, r#"{"sandbox":{"enabled":true}}"#)?
+    }
+}
+
+test "transport: test_sandbox_network_config" {
+    let network = SandboxSettings.Network {
+        allow_unix_sockets: .Some(["/tmp/ssh-agent.sock"]),
+        allow_all_unix_sockets: .Some(false),
+        allow_local_binding: .Some(true),
+        http_proxy_port: .Some(8080),
+        socks_proxy_port: .Some(8081),
+    }
+    provide { std.sys.Host } {
+        let sent = sent_settings(Options { sandbox: .Some(SandboxSettings { enabled: .Some(true), network: .Some(network) }.to_json()) })?
+        assert same_json(
+            dig(sent, "sandbox.network"),
+            r#"{"allowUnixSockets":["/tmp/ssh-agent.sock"],"allowAllUnixSockets":false,"allowLocalBinding":true,"httpProxyPort":8080,"socksProxyPort":8081}"#,
+        )?
+    }
+}
+
+test "transport: test_sandbox_ignore_violations_passed_through" {
+    let violations: Map<str, Vec<str>> = Map.new()
+    violations.insert("*", ["/etc/hosts"])
+    violations.insert("npm test", ["registry.npmjs.org"])
+    provide { std.sys.Host } {
+        let sent = sent_settings(Options { sandbox: .Some(SandboxSettings { enabled: .Some(true), ignore_violations: .Some(violations) }.to_json()) })?
+        assert same_json(dig(sent, "sandbox.ignoreViolations"), r#"{"*":["/etc/hosts"],"npm test":["registry.npmjs.org"]}"#)?
+    }
+}
+
+test "transport_sandbox: test_keys_only_in_settings_are_kept" {
+    provide { std.sys.Host } {
+        assert same_json(
+            merged_sandbox(r#"{"enabled":true,"excludedCommands":["docker"],"network":{"allowLocalBinding":true},"filesystem":{"allowWrite":["/tmp/out"]}}"#, r#"{"network":{"allowedDomains":["example.com"]}}"#)?,
+            r#"{"enabled":true,"excludedCommands":["docker"],"network":{"allowLocalBinding":true,"allowedDomains":["example.com"]},"filesystem":{"allowWrite":["/tmp/out"]}}"#,
+        )?
+    }
+}
+
+test "transport_sandbox: test_allow_unsandboxed_commands_false_from_settings_is_kept" {
+    provide { std.sys.Host } {
+        assert dig(merged_sandbox(r#"{"enabled":true,"allowUnsandboxedCommands":false}"#, r#"{"enabled":true}"#)?, "allowUnsandboxedCommands") == value("false")?
+    }
+}
+
+test "transport_sandbox: test_other_settings_are_kept" {
+    let settings = r#"{"permissions":{"deny":["Bash(rm:*)"]},"sandbox":{"enabled":false}}"#
+    provide { std.sys.Host } {
+        assert same_json(
+            sent_settings(Options { settings: .Some(settings), sandbox: .Some(value(r#"{"enabled":true}"#)?) })?,
+            r#"{"permissions":{"deny":["Bash(rm:*)"]},"sandbox":{"enabled":true}}"#,
+        )?
+    }
+}
+
+test "transport_sandbox: test_option_value_replaces_settings_value" {
+    provide { std.sys.Host } {
+        assert same_json(
+            merged_sandbox(
+                r#"{"enabled":false,"excludedCommands":["docker","git"],"network":{"allowedDomains":["a.example"],"allowLocalBinding":true},"filesystem":{"allowWrite":["/a"],"allowRead":["/b"]},"ignoreViolations":{"*":["/x"]}}"#,
+                r#"{"enabled":true,"excludedCommands":["git"],"network":{"allowedDomains":["b.example"],"allowLocalBinding":false},"filesystem":{"allowWrite":["/c"],"allowRead":[]},"ignoreViolations":{"npm":["/y"]}}"#,
+            )?,
+            r#"{"enabled":true,"excludedCommands":["git"],"network":{"allowedDomains":["b.example"],"allowLocalBinding":false},"filesystem":{"allowWrite":["/c"],"allowRead":[]},"ignoreViolations":{"*":["/x"],"npm":["/y"]}}"#,
+        )?
+    }
+}
+
+test "transport_sandbox: test_option_list_for_an_ignore_violations_command_replaces_settings_list" {
+    provide { std.sys.Host } {
+        assert same_json(
+            merged_sandbox(r#"{"ignoreViolations":{"*":["/x"],"npm":["/old","/y"]}}"#, r#"{"ignoreViolations":{"npm":["/y"],"git":["/z"]}}"#)?,
+            r#"{"ignoreViolations":{"*":["/x"],"npm":["/y"],"git":["/z"]}}"#,
+        )?
+    }
+}
+
+test "transport_sandbox: test_none_in_option_keeps_settings_value" {
+    provide { std.sys.Host } {
+        assert same_json(
+            merged_sandbox(r#"{"enabled":true,"network":{"allowedDomains":["a.example"]}}"#, r#"{"enabled":null,"network":{"allowedDomains":null,"allowLocalBinding":true}}"#)?,
+            r#"{"enabled":true,"network":{"allowedDomains":["a.example"],"allowLocalBinding":true}}"#,
+        )?
+    }
+}
+
+test "transport_sandbox: test_none_without_a_settings_value_is_left_out" {
+    let option = r#"{"enabled":true,"network":{"allowedDomains":null,"allowLocalBinding":true},"ripgrep":{"command":"/usr/bin/rg","args":null},"credentials":{"files":[{"path":"~/.netrc","mode":"deny","extract":null}]},"excludedCommands":["docker",null]}"#
+    provide { std.sys.Host } {
+        assert same_json(
+            sandbox_only(option)?,
+            r#"{"sandbox":{"enabled":true,"excludedCommands":["docker"],"network":{"allowLocalBinding":true},"ripgrep":{"command":"/usr/bin/rg"},"credentials":{"files":[{"path":"~/.netrc","mode":"deny"}]}}}"#,
+        )?
+        assert same_json(
+            dig(merged_sandbox(r#"{"credentials":{"files":[{"path":"~/.a","mode":"deny"}]}}"#, option)?, "credentials"),
+            r#"{"files":[{"path":"~/.a","mode":"deny"},{"path":"~/.netrc","mode":"deny"}]}"#,
+        )?
+    }
+}
+
+test "transport_sandbox: test_restriction_lists_are_combined" {
+    provide { std.sys.Host } {
+        assert same_json(
+            merged_sandbox(
+                r#"{"filesystem":{"denyRead":["~/.ssh","~/.aws"],"denyWrite":["/etc"]},"network":{"deniedDomains":["bad.example","old.example"]},"credentials":{"files":[{"path":"~/.netrc","mode":"deny"}],"envVars":[{"name":"TOKEN","mode":"deny"}]}}"#,
+                r#"{"filesystem":{"denyRead":["~/.aws","~/.gnupg"],"denyWrite":["/usr"]},"network":{"deniedDomains":["bad.example","worse.example"]},"credentials":{"files":[{"path":"~/.netrc","mode":"deny"}],"envVars":[{"name":"KEY","mode":"deny"}]}}"#,
+            )?,
+            r#"{"filesystem":{"denyRead":["~/.ssh","~/.aws","~/.gnupg"],"denyWrite":["/etc","/usr"]},"network":{"deniedDomains":["bad.example","old.example","worse.example"]},"credentials":{"files":[{"path":"~/.netrc","mode":"deny"},{"path":"~/.netrc","mode":"deny"}],"envVars":[{"name":"TOKEN","mode":"deny"},{"name":"KEY","mode":"deny"}]}}"#,
+        )?
+    }
+}
+
+test "transport_sandbox: test_aws_pairs_are_replaced_not_combined" {
+    provide { std.sys.Host } {
+        assert same_json(
+            dig(merged_sandbox(r#"{"credentials":{"awsPairs":[{"accessKeyIdVar":"A"}]}}"#, r#"{"credentials":{"awsPairs":[{"accessKeyIdVar":"B"}]}}"#)?, "credentials.awsPairs"),
+            r#"[{"accessKeyIdVar":"B"}]"#,
+        )?
+    }
+}
+
+test "transport_sandbox: test_restriction_list_replaces_a_settings_value_that_is_not_a_list" {
+    provide { std.sys.Host } {
+        assert same_json(merged_sandbox(r#"{"filesystem":{"denyRead":"~/.ssh"}}"#, r#"{"filesystem":{"denyRead":["~/.aws"]}}"#)?, r#"{"filesystem":{"denyRead":["~/.aws"]}}"#)?
+    }
+}
+
+test "transport_sandbox: test_ripgrep_and_tls_terminate_are_replaced_whole" {
+    provide { std.sys.Host } {
+        let result = merged_sandbox(
+            r#"{"ripgrep":{"command":"/opt/rg","args":["--hidden"]},"network":{"tlsTerminate":{"caCertPath":"/a.pem","caKeyPath":"/a.key"}}}"#,
+            r#"{"ripgrep":{"command":"/usr/bin/rg"},"network":{"tlsTerminate":{"caCertPath":"/b.pem"}}}"#,
+        )?
+        assert same_json(dig(result, "ripgrep"), r#"{"command":"/usr/bin/rg"}"#)?
+        assert same_json(dig(result, "network.tlsTerminate"), r#"{"caCertPath":"/b.pem"}"#)?
+    }
+}
+
+test "transport_sandbox: test_settings_sandbox_that_is_not_an_object_is_ignored" {
+    provide { std.sys.Host } {
+        for inline in ["null", "\"on\"", "[\"enabled\"]", "1"] { assert same_json(merged_sandbox(inline, r#"{"enabled":true}"#)?, r#"{"enabled":true}"#)? }
+    }
+}
+
+test "transport_sandbox: test_caller_option_is_not_changed" {
+    let sandbox = value(r#"{"enabled":true,"filesystem":{"denyRead":["~/.aws"]},"network":{"allowedDomains":["example.com"]},"credentials":{"files":[{"path":"~/.netrc","mode":"deny"}]},"ripgrep":{"command":"/usr/bin/rg","args":["--hidden"]}}"#)?
+    let settings = r#"{"sandbox":{"filesystem":{"denyRead":["~/.ssh"],"disabled":true},"network":{"httpProxyPort":8080},"credentials":{"files":[{"path":"~/.a","mode":"deny"}]}}}"#
+    let options = Options { settings: .Some(settings), sandbox: .Some(sandbox.clone()) }
+    provide { std.sys.Host } {
+        let first = sent_settings(options)?
+        assert sent_settings(options)? == first
+        assert options.sandbox == .Some(sandbox)
+    }
+}
+
+test "transport_sandbox: test_option_copied_whole_is_not_changed" {
+    let sandbox = value(r#"{"network":{"allowedDomains":["example.com"],"httpProxyPort":null,"socksProxyPort":null},"filesystem":{"denyRead":["~/.ssh"],"disabled":null},"credentials":{"files":[{"path":"~/.netrc","mode":"deny"}]}}"#)?
+    let all_settings: Vec<Option<str>> = [.None, .Some("{}"), .Some(r#"{"sandbox": {}}"#)]
+    provide { std.sys.Host } {
+        for settings in all_settings {
+            let options = Options { settings: settings.clone(), sandbox: .Some(sandbox.clone()) }
+            assert same_json(
+                sent_settings(options)?,
+                r#"{"sandbox":{"network":{"allowedDomains":["example.com"]},"filesystem":{"denyRead":["~/.ssh"]},"credentials":{"files":[{"path":"~/.netrc","mode":"deny"}]}}}"#,
+            )?
+            assert options.sandbox == .Some(sandbox.clone())
+        }
+    }
+}
+
+test "transport_sandbox: test_sandbox_only_is_unchanged" {
+    provide { std.sys.Host } { assert same_json(sandbox_only(r#"{"enabled":true}"#)?, r#"{"sandbox":{"enabled":true}}"#)? }
+}
+
+test "transport_sandbox: test_fail_if_unavailable_is_not_added" {
+    provide { std.sys.Host } { assert dig(merged_sandbox(r#"{"network":{}}"#, r#"{"enabled":true}"#)?, "failIfUnavailable") == value("null")? }
+}
+
+test "transport_sandbox: test_settings_disabled_is_dropped_when_option_configures_filesystem" {
+    let options: Vec<str> = [
+        r#"{"filesystem":{"denyRead":["~/.ssh"]}}"#,
+        r#"{"filesystem":{}}"#,
+        r#"{"credentials":{"files":[{"path":"~/.netrc","mode":"deny"}]}}"#,
+        r#"{"credentials":{"files":[{"path":"~/.aws","mode":"mask"}]}}"#,
+        r#"{"credentials":{"preset":"standard"}}"#,
+    ]
+    provide { std.sys.Host } {
+        for option in options {
+            let filesystem = dig(merged_sandbox(r#"{"filesystem":{"disabled":true,"allowWrite":["/tmp"]}}"#, option)?, "filesystem")
+            assert json_field(filesystem, "disabled").is_none()
+            assert dig(filesystem, "allowWrite") == value(r#"["/tmp"]"#)?
+        }
+    }
+}
+
+test "transport_sandbox: test_settings_disabled_is_kept_when_option_leaves_filesystem_alone" {
+    let options: Vec<str> = [
+        r#"{"enabled":true}"#,
+        r#"{"network":{"allowedDomains":["example.com"]}}"#,
+        r#"{"credentials":{"files":[]}}"#,
+        r#"{"credentials":{"preset":"none"}}"#,
+        r#"{"credentials":{"envVars":[{"name":"TOKEN","mode":"deny"}]}}"#,
+    ]
+    provide { std.sys.Host } {
+        for option in options { assert same_json(dig(merged_sandbox(r#"{"filesystem":{"disabled":true}}"#, option)?, "filesystem"), r#"{"disabled":true}"#)? }
+    }
+}
+
+test "transport_sandbox: test_settings_disabled_is_kept_when_option_filesystem_is_none" {
+    provide { std.sys.Host } {
+        assert same_json(dig(merged_sandbox(r#"{"filesystem":{"disabled":true}}"#, r#"{"filesystem":null}"#)?, "filesystem"), r#"{"disabled":true}"#)?
+    }
+}
+
+test "transport_sandbox: test_option_disabled_wins" {
+    provide { std.sys.Host } {
+        for disabled in ["true", "false"] {
+            let filesystem = r#"{"disabled":VALUE,"denyRead":["~/.ssh"]}"#.replace("VALUE", disabled)
+            assert same_json(dig(merged_sandbox(r#"{"filesystem":{"disabled":true}}"#, "{\"filesystem\":$filesystem}")?, "filesystem"), filesystem)?
+        }
+    }
+}
+
+test "transport_sandbox: test_only_the_boolean_true_is_dropped" {
+    provide { std.sys.Host } {
+        assert same_json(
+            dig(merged_sandbox(r#"{"filesystem":{"disabled":1}}"#, r#"{"filesystem":{"denyRead":["~/.ssh"]}}"#)?, "filesystem"),
+            r#"{"disabled":1,"denyRead":["~/.ssh"]}"#,
+        )?
+    }
+}
+
+test "transport_sandbox: test_settings_entry" {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var("HOME") ?? "/"
+        let cases: Vec<(str, str, bool)> = [
+            ("~/p/x", "~/p/x", false),
+            ("~/p/x/", "$home/p/x/a", false),
+            ("~/p/x/**", "~/p/x/a/**", false),
+            ("/p/x", "/p/y/../x/a", false),
+            ("/p/x", " /P/X/a", false),
+            ("/p/x", "../../p/x/a", false),
+            ("/p/x", "./a", false),
+            ("/p/x", "//p/x/a", false),
+            ("/p/x", "/p/*", false),
+            ("/p/x", "/p/*/a", false),
+            ("/p/x", "/p/x/*.md", false),
+            ("/", "/p", false),
+            ("~/p/x", "~/p", true),
+            ("~/p/x", "~/p/**", true),
+            ("~/p/x", "~/p/x-old", true),
+            ("~/p/x", "~/q/*.md", true),
+        ]
+        for (deny, allow, kept) in cases {
+            assert allow_reads_sent(deny, allow, Options {})? == (if kept { json_list([json_str(allow)]) } else { json_list([]) })
+        }
+    }
+}
+
+/// What is left of `allowRead` in the settings when the sandbox option denies reading `deny`.
+priv fn allow_reads_sent(deny: str, allow: str, options: Options) -> std.json.Value needs { std.sys.Fs, std.sys.Env } fails { Error, std.json.Bad } {
+    let o = options.clone()
+    o.settings = .Some(r#"{"sandbox":{"filesystem":{"allowRead":[ENTRY]}}}"#.replace("ENTRY", json_str(allow).encode()))
+    o.sandbox = .Some(value(r#"{"filesystem":{"denyRead":[ENTRY]}}"#.replace("ENTRY", json_str(deny).encode()))?)
+    dig(sent_settings(o)?, "sandbox.filesystem.allowRead")
+}
+
+test "transport_sandbox: test_tilde_is_the_home_set_in_env" {
+    provide { std.sys.Host } {
+        with_folder { folder => {
+            let own = std.sys.Env.var("HOME") ?? "/"
+            let options = Options { env: str_map([("HOME", folder.clone()), ("USERPROFILE", folder.clone())]) }
+            let none = json_list([])
+            assert allow_reads_sent("~/p", "$folder/p/a", options)? == none
+            assert allow_reads_sent("$folder/p", "~/p/a", options)? == none
+            assert allow_reads_sent("~/p", "$own/p/a", options)? == json_list([json_str("$own/p/a")])
+        } }?
+    }
+}
+
+test "transport_sandbox: test_no_home_folder_does_not_raise" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Empty } {
+            assert dig(merged_sandbox(r#"{"filesystem":{"allowRead":["~/p/a"]}}"#, r#"{"filesystem":{"denyRead":["~/p"]}}"#)?, "filesystem.allowRead") == json_list([])
+        }
+    }
+}
+
+test "transport_sandbox: test_allow_read_set_by_option_is_kept" {
+    provide { std.sys.Host } {
+        assert dig(merged_sandbox(r#"{"filesystem":{"allowRead":["~/p/b"]}}"#, r#"{"filesystem":{"denyRead":["~/p"],"allowRead":["~/p/a"]}}"#)?, "filesystem.allowRead") == value(r#"["~/p/a"]"#)?
+    }
+}
+
+priv const PROXY_PORTS: str = r#"{"network":{"httpProxyPort":8080,"socksProxyPort":1080}}"#
+
+/// The network settings sent when the settings hold proxy ports.
+priv fn network_sent(network: str) -> std.json.Value needs { std.sys.Fs, std.sys.Env } fails { Error, std.json.Bad } {
+    dig(merged_sandbox(PROXY_PORTS, "{\"network\":$network}")?, "network")
+}
+
+test "transport_sandbox: test_settings_ports_are_dropped_when_option_limits_domains" {
+    let limits: Vec<str> = [
+        r#"{"allowedDomains":["example.com"]}"#,
+        r#"{"deniedDomains":["bad.example"]}"#,
+        r#"{"strictAllowlist":true}"#,
+        r#"{"allowedDomains":[]}"#,
+        r#"{"allowedDomains":[],"strictAllowlist":true}"#,
+    ]
+    provide { std.sys.Host } {
+        for network in limits {
+            let sent = network_sent(network)?
+            assert json_field(sent, "httpProxyPort").is_none()
+            assert json_field(sent, "socksProxyPort").is_none()
+        }
+    }
+}
+
+test "transport_sandbox: test_settings_ports_are_kept_otherwise" {
+    let others: Vec<str> = [
+        r#"{"allowLocalBinding":true}"#,
+        r#"{"strictAllowlist":false}"#,
+        r#"{"strictAllowlist":1}"#,
+        r#"{"deniedDomains":[]}"#,
+        r#"{"allowedDomains":null}"#,
+        r#"{"allowedDomains":null,"deniedDomains":null}"#,
+    ]
+    provide { std.sys.Host } {
+        for network in others {
+            let sent = network_sent(network)?
+            assert dig(sent, "httpProxyPort") == value("8080")?
+            assert dig(sent, "socksProxyPort") == value("1080")?
+        }
+    }
+}
+
+test "transport_sandbox: test_ports_set_by_option_are_kept" {
+    provide { std.sys.Host } {
+        for network in [r#"{"allowedDomains":["example.com"],"httpProxyPort":9090}"#, r#"{"deniedDomains":["bad.example"],"socksProxyPort":9091}"#] {
+            assert same_json(network_sent(network)?, network)?
+        }
+    }
+}
+
+test "transport_sandbox: test_option_without_network_keeps_ports" {
+    provide { std.sys.Host } {
+        assert same_json(dig(merged_sandbox(PROXY_PORTS, r#"{"enabled":true}"#)?, "network"), r#"{"httpProxyPort":8080,"socksProxyPort":1080}"#)?
+    }
+}
+
+/// `FILE` and `RULE` in `text` as the path of a settings file and the rule that protects it.
+priv fn with_file(text: str, file: str) -> str { text.replace("FILE", file).replace("RULE", "Edit(${rule_path(file, .Posix)})") }
+
+/// What is sent when a settings file holds `content`.
+priv fn sent_with_file(folder: str, content: str, sandbox: str) -> std.json.Value needs { std.sys.Fs, std.sys.Env } fails { Error, std.json.Bad, std.sys.IoError } {
+    std.sys.write_text("$folder/settings.json", content)?
+    sent_settings(Options { settings: .Some("$folder/settings.json"), sandbox: .Some(value(sandbox)?) })?
+}
+
+test "transport_sandbox: test_file_contents_are_merged" {
+    let content = r#"{"permissions":{"deny":["Read(//etc/**)"]},"sandbox":{"filesystem":{"denyRead":["~/.ssh"],"disabled":true},"network":{"httpProxyPort":8080}}}"#
+    let expected = r#"{"permissions":{"deny":["Read(//etc/**)"],"ask":["RULE"]},"sandbox":{"enabled":true,"filesystem":{"denyRead":["~/.ssh","~/.aws"],"denyWrite":["FILE"]},"network":{"allowedDomains":["example.com"]}}}"#
+    provide { std.sys.Host } {
+        with_folder { folder => {
+            let sent = sent_with_file(folder, content, r#"{"enabled":true,"filesystem":{"denyRead":["~/.aws"]},"network":{"allowedDomains":["example.com"]}}"#)?
+            assert same_json(sent, with_file(expected, "$folder/settings.json"))?
+        } }?
+    }
+}
+
+test "transport_sandbox: test_allow_unsandboxed_commands_false_from_file_is_kept" {
+    provide { std.sys.Host } {
+        with_folder { folder => {
+            assert dig(sent_with_file(folder, r#"{"sandbox":{"enabled":true,"allowUnsandboxedCommands":false}}"#, r#"{"enabled":true}"#)?, "sandbox.allowUnsandboxedCommands") == value("false")?
+        } }?
+    }
+}
+
+test "transport_sandbox: test_file_without_a_sandbox_block_gets_the_option" {
+    let expected = r#"{"permissions":{"deny":["Bash"],"ask":["RULE"]},"sandbox":{"enabled":true,"filesystem":{"denyWrite":["FILE"]}}}"#
+    provide { std.sys.Host } {
+        with_folder { folder => {
+            assert same_json(sent_with_file(folder, r#"{"permissions":{"deny":["Bash"]}}"#, r#"{"enabled":true}"#)?, with_file(expected, "$folder/settings.json"))?
+        } }?
+    }
+}
+
+test "transport_sandbox: test_file_that_is_not_an_object_raises" {
+    provide { std.sys.Host } {
+        for content in ["[1, 2]", "\"text\"", "1", "null"] {
+            with_folder { folder => {
+                std.sys.write_text("$folder/settings.json", content)?
+                let refused = command_refusal(Options { settings: .Some("$folder/settings.json"), sandbox: .Some(value(r#"{"enabled":true}"#)?) })
+                assert refused.contains("must contain a JSON object")
+            } }?
+        }
+    }
+}
+
+/// Options with this `--settings` among the extra arguments and an enabled sandbox.
+priv fn with_extra_settings(settings: Option<str>) -> Options fails { std.json.Bad } {
+    Options { extra_args: flags([("settings", settings.clone())]), sandbox: .Some(value(r#"{"enabled":true}"#)?) }
+}
+
+test "transport_sandbox: test_sandbox_is_merged_into_extra_args_settings" {
+    provide { std.sys.Host } {
+        assert same_json(sent_settings(with_extra_settings(.Some(r#"{"model": "a", "sandbox": {"enabled": false}}"#))?)?, r#"{"model":"a","sandbox":{"enabled":true}}"#)?
+    }
+}
+
+priv const FILE_MODEL: str = r#"{"model":"a","permissions":{"ask":["RULE"]},"sandbox":{"enabled":true,"filesystem":{"denyWrite":["FILE"]}}}"#
+
+test "transport_sandbox: test_extra_args_settings_file_is_merged" {
+    provide { std.sys.Host } {
+        with_folder { folder => {
+            std.sys.write_text("$folder/settings.json", r#"{"model":"a"}"#)?
+            assert same_json(sent_settings(with_extra_settings(.Some("$folder/settings.json"))?)?, with_file(FILE_MODEL, "$folder/settings.json"))?
+        } }?
+    }
+}
+
+test "transport_sandbox: test_settings_option_takes_precedence_over_extra_args" {
+    provide { std.sys.Host } {
+        let options = with_extra_settings(.Some(r#"{"model": "b"}"#))?
+        options.settings = .Some(r#"{"model": "a"}"#)
+        options.extra_args.insert("debug-to-stderr", .None)
+        assert same_json(sent_settings(options)?, r#"{"model":"a","sandbox":{"enabled":true}}"#)?
+        assert command_for(options)?.contains("--debug-to-stderr")
+    }
+}
+
+test "transport_sandbox: test_relative_extra_args_path_is_read_from_cwd" {
+    provide { std.sys.Host } {
+        with_folder { folder => {
+            std.sys.write_text("$folder/settings.json", r#"{"model": "a"}"#)?
+            let options = with_extra_settings(.Some("settings.json"))?
+            options.cwd = .Some(folder.clone())
+            assert same_json(sent_settings(options)?, with_file(FILE_MODEL, "$folder/settings.json"))?
+        } }?
+    }
+}
+
+test "transport_sandbox: test_extra_args_settings_that_cannot_be_loaded_raise" {
+    provide { std.sys.Host } {
+        with_folder { folder => { assert command_refusal(with_extra_settings(.Some("$folder/missing.json"))?).contains("Failed to load settings") } }?
+    }
+}
+
+test "transport_sandbox: test_valueless_extra_args_settings_is_not_sent" {
+    provide { std.sys.Host } { assert same_json(sent_settings(with_extra_settings(.None)?)?, r#"{"sandbox":{"enabled":true}}"#)? }
+}
+
+test "transport_sandbox: test_extra_args_settings_without_sandbox_is_unchanged" {
+    provide { std.sys.Host } {
+        let cmd = command_for(Options { settings: .Some(r#"{"model": "a"}"#), extra_args: flags([("settings", .Some(r#"{"model": "b"}"#))]) })?
+        let values: Vec<str> = [cmd[i + 1].clone() for i in 0..cmd.len() if cmd[i] == "--settings"]
+        assert values == [r#"{"model": "a"}"#, r#"{"model": "b"}"#]
+    }
+}
+
+/// What is sent when `app.json` in the working folder holds `content`.
+priv fn sent_with_app(folder: str, content: str, options: Options) -> std.json.Value needs { std.sys.Fs, std.sys.Env } fails { Error, std.json.Bad, std.sys.IoError } {
+    std.sys.write_text("$folder/app.json", content)?
+    let o = options.clone()
+    o.cwd = .Some(folder.clone())
+    o.settings = .Some("app.json")
+    if o.sandbox.is_none() { o.sandbox = .Some(json_empty_object()) }
+    sent_settings(o)?
+}
+
+priv fn sandboxed(sandbox: str) -> Options fails { std.json.Bad } { Options { sandbox: .Some(value(sandbox)?) } }
+
+test "transport_settings_file: test_file_is_added_to_existing_lists" {
+    let content = r#"{"permissions":{"ask":["Bash"]},"sandbox":{"filesystem":{"denyWrite":["/a"]}}}"#
+    let expected = r#"{"permissions":{"ask":["Bash","RULE"]},"sandbox":{"filesystem":{"denyWrite":["/a","/b","FILE"]}}}"#
+    provide { std.sys.Host } {
+        with_folder { folder => {
+            assert same_json(sent_with_app(folder, content, sandboxed(r#"{"filesystem":{"denyWrite":["/b"]}}"#)?)?, with_file(expected, "$folder/app.json"))?
+        } }?
+    }
+}
+
+test "transport_settings_file: test_sandbox_option_is_not_changed" {
+    provide { std.sys.Host } {
+        with_folder { folder => {
+            let options = sandboxed(r#"{"filesystem":{"denyWrite":["/b"]}}"#)?
+            let _ = sent_with_app(folder, "{}", options)?
+            assert options.sandbox == .Some(value(r#"{"filesystem":{"denyWrite":["/b"]}}"#)?)
+        } }?
+    }
+}
+
+test "transport_settings_file: test_null_counts_as_missing" {
+    provide { std.sys.Host } {
+        with_folder { folder => { assert dig(sent_with_app(folder, r#"{"permissions":null}"#, Options {})?, "permissions.ask").len() == 1 } }?
+    }
+}
+
+test "transport_settings_file: test_link_is_followed" {
+    provide { std.sys.Host } {
+        with_folder { folder => {
+            std.sys.Fs.make_dir_all("$folder/real")?
+            std.sys.write_text("$folder/real/b.json", r#"{"sandbox":{"filesystem":{"denyRead":["a"]}}}"#)?
+            std.sys.Fs.symlink("$folder/real/b.json", "$folder/app.json")?
+            let sent = sent_settings(Options { cwd: .Some(folder.clone()), settings: .Some("app.json"), sandbox: .Some(json_empty_object()) })?
+            assert dig(sent, "sandbox.filesystem.denyRead") == json_list([json_str("$folder/real/a")])
+            assert dig(sent, "sandbox.filesystem.denyWrite") == json_list([json_str("$folder/real/b.json")])
+        } }?
+    }
+}
+
+test "transport_settings_file: test_wrong_type_is_sent_unchanged" {
+    let contents: Vec<str> = [
+        r#"{"permissions":["Bash"]}"#,
+        r#"{"permissions":{"ask":"Bash"}}"#,
+        r#"{"sandbox":{"filesystem":[]}}"#,
+        r#"{"sandbox":{"filesystem":{"denyWrite":"/a"}}}"#,
+    ]
+    provide { std.sys.Host } {
+        for content in contents {
+            with_folder { folder => {
+                let sent = sent_with_app(folder, content, Options {})?
+                for key in ["permissions", "sandbox"] {
+                    if json_field(value(content)?, key) is .Some(expected) { assert json_field(sent, key) == .Some(expected.clone()) }
+                }
+            } }?
+        }
+    }
+}
+
+test "transport_settings_file: test_no_ask_rule_in_bypass_mode" {
+    let mode_flag = flags([("permission-mode", .Some("bypassPermissions"))])
+    let accept_flag = flags([("permission-mode", .Some("acceptEdits"))])
+    let cases: Vec<(str, Options, bool)> = [
+        ("{}", Options { permission_mode: .Some(.BypassPermissions) }, false),
+        ("{}", Options { extra_args: flags([("dangerously-skip-permissions", .None)]) }, false),
+        ("{}", Options { extra_args: mode_flag }, false),
+        (r#"{"defaultMode":"bypassPermissions"}"#, Options {}, false),
+        (r#"{"defaultMode":"bypassPermissions"}"#, Options { permission_mode: .Some(.AcceptEdits) }, true),
+        ("{}", Options { permission_mode: .Some(.BypassPermissions), extra_args: accept_flag }, true),
+    ]
+    provide { std.sys.Host } {
+        for (permissions, options, asks) in cases {
+            with_folder { folder => {
+                let sent = sent_with_app(folder, "{\"permissions\":$permissions}", options)?
+                assert json_field(dig(sent, "permissions"), "ask").is_some() == asks
+                assert dig(sent, "sandbox.filesystem.denyWrite") == json_list([json_str("$folder/app.json")])
+            } }?
+        }
+    }
+}
+
+test "transport_settings_file: test_rule_path" {
+    assert rule_path("/a b/c.json", .Posix) == "//a b/c.json"
+    assert rule_path("/[a]/*/(b", .Posix) == r"//[[]a]/\\*/\(b"
+    assert rule_path(r"C:\a (x86)\b.json", .Windows) == r"C:/a \(x86\)/b.json"
+}
+
+test "transport_settings_file: test_sandbox_path" {
+    provide { std.sys.Host } {
+        for (key, path) in [("allowRead", "a"), ("allowWrite", ".."), ("denyRead", "./a/**"), ("denyWrite", "~a")] {
+            with_folder { folder => {
+                let sent = sent_with_app(folder, r#"{"sandbox":{"filesystem":{"KEY":["PATH"]}}}"#.replace("KEY", key).replace("PATH", path), Options {})?
+                assert (dig(sent, "sandbox.filesystem.$key.0").as_str() ?? "").replace("/./", "/") == "$folder/$path".replace("/./", "/")
+            } }?
+        }
+    }
+}
+
+test "transport_settings_file: test_credentials_file" {
+    provide { std.sys.Host } {
+        with_folder { folder => {
+            let sent = sent_with_app(folder, r#"{"sandbox":{"credentials":{"files":[{"path":"a","mode":"deny"}]}}}"#, Options {})?
+            assert same_json(dig(sent, "sandbox.credentials.files"), r#"[{"path":"FOLDER/a","mode":"deny"}]"#.replace("FOLDER", folder))?
+        } }?
+    }
+}
+
+test "transport_settings_file: test_rule" {
+    provide { std.sys.Host } {
+        for (key, tool) in [("allow", "Edit"), ("ask", "Read"), ("deny", "Read")] {
+            with_folder { folder => {
+                let sent = sent_with_app(folder, r#"{"permissions":{"KEY":["TOOL(/a/**)"]}}"#.replace("KEY", key).replace("TOOL", tool), Options {})?
+                assert dig(sent, "permissions.$key.0") == json_str("$tool(${rule_path(folder, .Posix)}/a/**)")
+            } }?
+        }
+    }
+}
+
+test "transport_settings_file: test_relative_allows_are_dropped_when_option_denies_reads" {
+    let content = r#"{"permissions":{"allow":["Edit(/a)","Bash"],"deny":["Read(/b)"]},"sandbox":{"filesystem":{"allowRead":["a"],"allowWrite":["a","/c"]}}}"#
+    provide { std.sys.Host } {
+        with_folder { folder => {
+            let sent = sent_with_app(folder, content, sandboxed(r#"{"filesystem":{"denyRead":["/d"]}}"#)?)?
+            assert dig(sent, "permissions.allow") == value(r#"["Bash"]"#)?
+            assert dig(sent, "permissions.deny.0") == json_str("Read(${rule_path(folder, .Posix)}/b)")
+            assert dig(sent, "sandbox.filesystem.allowRead") == json_list([])
+            assert dig(sent, "sandbox.filesystem.allowWrite") == value(r#"["/c"]"#)?
+        } }?
+    }
+}
+
+test "transport_settings_file: test_other_entries_are_kept" {
+    let rules = r#"["Read(//a)","Read(~/a)","Read(./a)","Read","Bash(/bin/ls)",1]"#
+    provide { std.sys.Host } {
+        with_folder { folder => {
+            let paths = r#"["/a","//a","~"," ~/a","FOLDER",1]"#.replace("FOLDER", folder)
+            let sent = sent_with_app(folder, "{\"permissions\":{\"deny\":$rules},\"sandbox\":{\"filesystem\":{\"denyRead\":$paths}}}", Options {})?
+            assert dig(sent, "permissions.deny") == value(rules)?
+            assert dig(sent, "sandbox.filesystem.denyRead") == value(paths)?
+        } }?
+    }
+}
+
+test "transport_settings_file: test_paths_expanded_on_windows_are_kept" {
+    let settings = value(r#"{"sandbox":{"filesystem":{"denyRead":["%USERPROFILE%\\.ssh","~\\a","b"]}}}"#)?
+    let moved = with_absolute_paths(settings, r"C:\app", json_empty_object(), .Windows)
+    assert same_json(dig(moved, "sandbox.filesystem.denyRead"), r#"["%USERPROFILE%\\.ssh","~\\a","C:\\app\\b"]"#)?
+}
+
+test "transport_settings_file: test_paths_in_the_sandbox_option_are_kept" {
+    provide { std.sys.Host } {
+        with_folder { folder => {
+            assert dig(sent_with_app(folder, "{}", sandboxed(r#"{"filesystem":{"denyRead":["a"]}}"#)?)?, "sandbox.filesystem.denyRead") == value(r#"["a"]"#)?
+        } }?
+    }
+}

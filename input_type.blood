@@ -1,0 +1,62 @@
+namespace claude_agents
+
+/// The type of a tool argument, for writing an input schema without JSON.
+@derive(Eq)
+pub enum InputType {
+    Text
+    Integer
+    Number
+    Boolean
+    /// A list of anything.
+    AnyList
+    List(InputType)
+    /// An object with any members.
+    AnyObject
+    Object(Vec<InputField>)
+    AnyOf(Vec<InputType>)
+    /// Tells Claude what the argument is for.
+    Described { kind: InputType, description: str }
+}
+
+@derive(Eq)
+pub struct InputField { pub name: str, pub kind: InputType, pub required: bool = true }
+
+pub fn InputType.to_schema(t: InputType) -> std.json.Value {
+    match t {
+        .Text => schema_type("string"),
+        .Integer => schema_type("integer"),
+        .Number => schema_type("number"),
+        .Boolean => schema_type("boolean"),
+        .AnyList => schema_type("array"),
+        .List(item) => json_with(schema_type("array"), "items", item.to_schema()),
+        .AnyObject => schema_type("object"),
+        .Object(fields) => {
+            let required: Vec<str> = [f.name.clone() for f in fields if f.required]
+            required.sort()
+            fields_schema(fields, required)
+        },
+        .AnyOf(kinds) => {
+            if kinds.len() == 1 { return kinds[0].to_schema() }
+            let choices: Vec<std.json.Value> = [k.to_schema() for k in kinds]
+            json_with(json_empty_object(), "anyOf", json_list(choices))
+        },
+        .Described { kind, description } => json_with(kind.to_schema(), "description", json_str(description)),
+    }
+}
+
+/// The input schema of a tool that takes these arguments, all of them required.
+pub fn input_schema(arguments: Vec<(str, InputType)>) -> std.json.Value {
+    let fields: Vec<InputField> = [InputField { name: name.clone(), kind: kind.clone() } for (name, kind) in arguments]
+    let names: Vec<str> = [f.name.clone() for f in fields]
+    let schema = fields_schema(fields, names)
+    if names.is_empty() { json_with(schema, "required", json_strs(names)) } else { schema }
+}
+
+priv fn schema_type(name: str) -> std.json.Value { json_with(json_empty_object(), "type", json_str(name)) }
+
+priv fn fields_schema(fields: Vec<InputField>, required: Vec<str>) -> std.json.Value {
+    let properties = std.json.object()
+    for f in fields { properties.push(f.name, f.kind.to_schema()) }
+    let out = json_with(schema_type("object"), "properties", properties.finish())
+    if required.is_empty() { out } else { json_with(out, "required", json_strs(required)) }
+}

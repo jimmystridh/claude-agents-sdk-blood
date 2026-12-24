@@ -1,0 +1,279 @@
+namespace claude_agents
+
+/// The login that Claude Code keeps outside its own files. The CLI resumes a stored session from a
+/// folder the SDK makes, where an older CLI doesn't find that login, so the SDK puts a copy there.
+pub shareable service SavedLogin default SavedLogin.System {
+    /// The login of `user` as JSON, or `.None` when there is none.
+    fn credentials(user: str) -> Option<str>;
+}
+
+/// The Keychain on macOS. Elsewhere Claude Code keeps the login in a file, and this finds none.
+pub layer SavedLogin.System: SavedLogin needs { std.sys.Process } {
+    fn credentials(user: str) -> Option<str> { if std.os.target() is .MacOs { keychain_login(user) } else { .None } }
+}
+
+/// No login outside the files.
+pub layer SavedLogin.Off: SavedLogin {
+    fn credentials(_user: str) -> Option<str> { .None }
+}
+
+priv fn keychain_login(user: str) -> Option<str> needs { std.sys.Process } {
+    let command = std.sys.command("security")
+    for word in ["find-generic-password", "-a", user.clone(), "-w", "-s", "Claude Code-credentials"] { std.sys.arg(mut command, word) }
+    command.timeout_ns = 5_000_000_000
+    let done = try std.sys.Process.run_status(command)
+    if done is .Ok(ran) && !ran.timed_out && exit_number(ran.status) == 0 {
+        let login = ran.stdout.trim()
+        if !login.is_empty() { return .Some(login) }
+    }
+    .None
+}
+
+/// A session from the store, written to a temporary configuration folder that the CLI resumes it from.
+priv struct ResumedSession { config_dir: str, session_id: str }
+
+/// Writes the session that `options` resume or continue, or gives `.None` when the CLI needs no help:
+/// without a store, without a session to resume, or when the store hasn't got it.
+priv fn write_resumed_session(options: Options, environment: Map<str, str>) -> Option<ResumedSession> needs {
+    SessionStore, SavedLogin, std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks
+} fails { Error } {
+    if !options.session_store { return .None }
+    let project = project_key(options.cwd)
+    let found: Option<LoadedSession> = if options.resume is .Some(id) {
+        // The id becomes part of a path.
+        if is_uuid(id) { load_session(project, id, options.load_timeout_ms)? } else { .None }
+    } else if options.continue_conversation {
+        newest_conversation(project, options.load_timeout_ms)?
+    } else { .None }
+    let .Some(session) = found else { return .None }
+    let folder = new_config_dir(environment)?
+    let written = try fill_config_dir(folder, project, session, options, environment)
+    if written is .Err(e) {
+        remove_config_dir(folder)
+        fail e.clone()
+    }
+    .Some(ResumedSession { config_dir: folder, session_id: session.id.clone() })
+}
+
+/// The options that make the CLI resume it. The CLI still finds its login where the caller's own
+/// configuration folder says, or the default one.
+pub fn ResumedSession.options_for(r: ResumedSession, options: Options, environment: Map<str, str>) -> Options {
+    let env = options.env.clone()
+    env.insert("CLAUDE_CONFIG_DIR", r.config_dir.clone())
+    if !options.env.contains(LOGIN_DIR_VARIABLE) {
+        if options.env.lookup("CLAUDE_CONFIG_DIR") is .Some(own) {
+            env.insert(LOGIN_DIR_VARIABLE.clone(), own.clone())
+        } else if !environment.contains(LOGIN_DIR_VARIABLE) {
+            env.insert(LOGIN_DIR_VARIABLE.clone(), environment.lookup("CLAUDE_CONFIG_DIR") ?? "")
+        }
+    }
+    Options { env, resume: .Some(r.session_id.clone()), continue_conversation: false, ..options.clone() }
+}
+
+/// Tells the CLI for which configuration folder to look up the login. Empty is the default one.
+priv const LOGIN_DIR_VARIABLE: str = "CLAUDE_SECURESTORAGE_CONFIG_DIR"
+
+priv struct LoadedSession { id: str, entries: Vec<std.json.Value> }
+
+priv fn load_session(project: str, id: str, timeout_ms: u64) -> Option<LoadedSession> needs { SessionStore, std.tasks.Tasks } fails { Error } {
+    let entries = load_in_time(SessionKey { project_key: project.clone(), session_id: id.clone() }, timeout_ms)?
+    if entries.is_empty() { .None } else { .Some(LoadedSession { id: id.clone(), entries }) }
+}
+
+/// The session that changed last. A subagent's transcript may be kept as a session of its own and be
+/// newer, and those are passed over.
+priv fn newest_conversation(project: str, timeout_ms: u64) -> Option<LoadedSession> needs { SessionStore, std.tasks.Tasks } fails { Error } {
+    let listed = try list_in_time(project, timeout_ms)
+    let sessions = in_time<Vec<StoredSession>>(move listed, "SessionStore.list_sessions()", timeout_ms)?
+    sessions.sort_by({ a, b => b.modified.cmp(a.modified) })
+    for s in sessions {
+        if !is_uuid(s.session_id) { continue }
+        if load_session(project, s.session_id, timeout_ms)? is .Some(session) && json_bool_field(session.entries[0], "isSidechain") != .Some(true) { return .Some(session.clone()) }
+    }
+    .None
+}
+
+priv fn load_in_time(key: SessionKey, timeout_ms: u64) -> Vec<std.json.Value> needs { SessionStore, std.tasks.Tasks } fails { Error } {
+    let of = if key.subpath is .Some(path) { " subpath $path" } else { "" }
+    let loaded = try load_within(key, timeout_ms)
+    in_time<Option<Vec<std.json.Value>>>(move loaded, "SessionStore.load() for session ${key.session_id}$of", timeout_ms)? ?? []
+}
+
+priv fn load_within(key: SessionKey, timeout_ms: u64) -> Result<Option<Vec<std.json.Value>>, SessionStore.Error> needs { SessionStore, std.tasks.Tasks } fails { std.tasks.Timeout } {
+    with_timeout(std.time.millis(timeout_ms.to_i64())) { try SessionStore.load(key) }
+}
+
+priv fn list_in_time(project: str, timeout_ms: u64) -> Result<Vec<StoredSession>, SessionStore.Error> needs { SessionStore, std.tasks.Tasks } fails { std.tasks.Timeout } {
+    with_timeout(std.time.millis(timeout_ms.to_i64())) { try SessionStore.list_sessions(project) }
+}
+
+priv fn subkeys_in_time(key: SessionKey, timeout_ms: u64) -> Result<Vec<str>, SessionStore.Error> needs { SessionStore, std.tasks.Tasks } fails { std.tasks.Timeout } {
+    with_timeout(std.time.millis(timeout_ms.to_i64())) { try SessionStore.list_subkeys(key) }
+}
+
+/// What the store answered. A failure says what was asked of it.
+priv fn in_time<T>(move answer: Result<Result<T, SessionStore.Error>, std.tasks.Timeout>, asked: str, timeout_ms: u64) -> T fails { Error } {
+    if std.tasks.scope_cancelled() { fail .Failed { message: "$asked was cancelled during resume materialization" } }
+    match answer {
+        .Ok(.Ok(value)) => move value,
+        .Ok(.Err(e)) => fail .Failed { message: "$asked failed during resume materialization: ${e.text()}" },
+        .Err(_) => fail .Failed { message: "$asked timed out after ${timeout_ms}ms during resume materialization" },
+    }
+}
+
+/// Makes an empty folder that only the user can look into, since it will hold a login.
+priv fn new_config_dir(environment: Map<str, str>) -> str needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let folder = std.path.join(temp_dir(environment, std.path.host_flavor()), "claude-resume-${new_uuid()?}")
+    std.sys.Fs.create_dir_mode(folder, 0o700) catch { e => fail file_failure(e) }
+    folder
+}
+
+priv fn temp_dir(environment: Map<str, str>, flavor: std.path.PathFlavor) -> str {
+    let variables: Vec<str> = if flavor is .Windows { ["TEMP", "TMP", "TMPDIR"] } else { ["TMPDIR"] }
+    for name in variables { if environment.lookup(name) is .Some(folder) && !folder.is_empty() { return folder.clone() } }
+    if flavor is .Windows { "${environment.lookup("SystemRoot") ?? "C:\\Windows"}\\Temp" } else { "/tmp" }
+}
+
+/// Removes the folder. On Windows a scanner may hold a new file open for a moment, so this tries a
+/// few times.
+priv fn remove_config_dir(folder: str) needs { std.sys.Fs, std.sys.Clock, std.Log } {
+    for attempt in 0..5 {
+        if attempt > 0 { std.sys.Clock.sleep(std.time.millis(100)) }
+        let removed = try std.sys.Fs.remove_tree(folder)
+        match removed {
+            .Ok(_) => return,
+            .Err(e) => if e.kind is .NotFound { return },
+        }
+    }
+    std.Log.warn("Could not remove $folder, which holds a copy of the Claude Code login")
+}
+
+priv fn fill_config_dir(folder: str, project: str, session: LoadedSession, options: Options, environment: Map<str, str>) needs {
+    SessionStore, SavedLogin, std.Log, std.sys.Fs, std.tasks.Tasks
+} fails { Error } {
+    let project_folder = std.path.join(std.path.join(folder, "projects"), project)
+    write_entries(std.path.join(project_folder, "${session.id}.jsonl"), session.entries)?
+    copy_login(folder, options, environment)
+    copy_settings(folder, options, environment)
+    write_agents(std.path.join(project_folder, session.id), SessionKey { project_key: project.clone(), session_id: session.id.clone() }, options.load_timeout_ms)?
+}
+
+priv fn write_entries(path: str, entries: Vec<std.json.Value>) needs { std.sys.Fs } fails { Error } { write_private(path, std.bytes.of_str(jsonl_lines(entries))) catch { e => fail file_failure(e) } }
+
+/// Writes a file that only the user can read, and makes its folder.
+priv fn write_private(path: str, content: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent_in(std.path.host_flavor(), path) ?? ".")?
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 0o600)?
+    let written = try std.sys.Fs.write_all(fd, content)
+    std.sys.Fs.close(move fd)?
+    written?
+}
+
+/// The configuration folder the caller chose, or an empty text.
+priv fn chosen_config_dir(options: Options, environment: Map<str, str>) -> str {
+    let own = options.env.lookup("CLAUDE_CONFIG_DIR") ?? ""
+    if own.is_empty() { environment.lookup("CLAUDE_CONFIG_DIR") ?? "" } else { own }
+}
+
+priv fn home_of(environment: Map<str, str>) -> str { home_dir(Options {}, environment, std.path.host_flavor()) }
+
+/// Copies the login to `folder`, for a CLI that looks for it there.
+priv fn copy_login(folder: str, options: Options, environment: Map<str, str>) needs { SavedLogin, std.Log, std.sys.Fs } {
+    let chosen = chosen_config_dir(options, environment)
+    let login = read_user_file(std.path.join(if chosen.is_empty() { std.path.join(home_of(environment), ".claude") } else { chosen }, ".credentials.json"))
+    let by_variable = is_set(options, environment, "ANTHROPIC_API_KEY") || is_set(options, environment, "CLAUDE_CODE_OAUTH_TOKEN")
+    if chosen.is_empty() && !environment.contains("CLAUDE_CONFIG_DIR") && !by_variable {
+        let user = first_said([environment.lookup("USER"), environment.lookup("LOGNAME")]) ?? "claude-code-user"
+        if SavedLogin.credentials(user) is .Some(saved) { login = .Some(std.bytes.of_str(saved)) }
+    }
+    if login is .Some(content) { write_user_file(std.path.join(folder, ".credentials.json"), without_refresh_token(content)) }
+}
+
+priv fn is_set(options: Options, environment: Map<str, str>, name: str) -> bool { !(options.env.lookup(name) ?? "").is_empty() || !(environment.lookup(name) ?? "").is_empty() }
+
+/// A refresh token works once. If the CLI used it from the copy, the caller's own login would end.
+priv fn without_refresh_token(content: Vec<u8>) -> Vec<u8> {
+    let login = json_object_in(std.text.from_utf8_lossy(content))
+    let token = json_field(login, "claudeAiOauth") ?? .Null
+    if token.get_view("refreshToken").is_none() { return content.clone() }
+    std.bytes.of_str(json_with(login, "claudeAiOauth", json_without(token, "refreshToken")).encode())
+}
+
+/// Copies the user's settings, which can name a program that gives the login.
+priv fn copy_settings(folder: str, options: Options, environment: Map<str, str>) needs { std.Log, std.sys.Fs } {
+    let chosen = chosen_config_dir(options, environment)
+    let home = home_of(environment)
+    if read_user_file(std.path.join(if chosen.is_empty() { home } else { chosen }, ".claude.json")) is .Some(content) { write_user_file(std.path.join(folder, ".claude.json"), content) }
+    let source = if chosen.is_empty() { std.path.join(home, ".claude") } else { chosen }
+    for name in ["settings.json", "cowork_settings.json"] {
+        if read_user_file(std.path.join(source, name)) is .Some(content) { write_user_file(std.path.join(folder, name), settings_for_resume(content)) }
+    }
+}
+
+/// Leaves out what misbehaves in another folder: plugins, which the CLI would install again from the
+/// network each time, and the way back to the old folder. Settings without those stay as they are.
+priv fn settings_for_resume(content: Vec<u8>) -> Vec<u8> {
+    let settings = json_object_in(without_byte_order_mark(std.text.from_utf8_slice(content) ?? ""))
+    let kept = json_without(json_without(settings, "enabledPlugins"), "extraKnownMarketplaces")
+    let env = json_field(settings, "env") ?? .Null
+    if env.get_view("CLAUDE_CONFIG_DIR").is_some() { kept = json_with(kept, "env", json_without(env, "CLAUDE_CONFIG_DIR")) }
+    if json_same(kept, settings) { content.clone() } else { std.bytes.of_str(kept.encode()) }
+}
+
+/// Reads one of the user's files. Resuming works without them, so one that can't be read is passed
+/// over. That includes a pipe, which would block.
+priv fn read_user_file(path: str) -> Option<Vec<u8>> needs { std.Log, std.sys.Fs } {
+    let found = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    let why = match found {
+        .Ok(st) => if st.kind is .File { "" } else { "not a regular file" },
+        .Err(e) => if e.kind is .NotFound { return .None } else { std.text.show(e.kind) },
+    }
+    if why.is_empty() {
+        let read = try std.sys.Fs.read(path)
+        match read {
+            .Ok(content) => return .Some(content.clone()),
+            .Err(e) => { why = std.text.show(e.kind) },
+        }
+    }
+    warn_skipping(path, why)
+    .None
+}
+
+priv fn write_user_file(path: str, content: Vec<u8>) needs { std.Log, std.sys.Fs } {
+    let written = try write_private(path, content)
+    if written is .Err(e) {
+        // Half a file would only confuse the CLI.
+        let _ = try std.sys.Fs.remove(path)
+        warn_skipping(path, std.text.show(e.kind))
+    }
+}
+
+priv fn warn_skipping(path: str, why: str) needs { std.Log } { std.Log.warn("[SessionStore] resume: skipping $path ($why)") }
+
+/// Writes the transcripts of the session's subagents, if the store can list them.
+priv fn write_agents(folder: str, session: SessionKey, timeout_ms: u64) needs { SessionStore, std.Log, std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let listed = try subkeys_in_time(session, timeout_ms)
+    if listed is .Ok(.Err(e)) && e is .NotSupported { return }
+    for subpath in in_time<Vec<str>>(move listed, "SessionStore.list_subkeys() for session ${session.session_id}", timeout_ms)? {
+        if !is_safe_subpath(subpath) {
+            std.Log.warn("[SessionStore] skipping unsafe subpath from list_subkeys: ${json_str(subpath).encode()}")
+            continue
+        }
+        let entries = load_in_time(SessionKey { project_key: session.project_key.clone(), session_id: session.session_id.clone(), subpath: .Some(subpath.clone()) }, timeout_ms)?
+        let about: Option<std.json.Value> = .None
+        let transcript: Vec<std.json.Value> = []
+        for e in entries { if json_str_field(e, "type") == .Some("agent_metadata") { about = .Some(e.clone()) } else { transcript.push(e.clone()) } }
+        let file = std.path.join(folder, "${std.text.join([part.clone() for part in subpath.split("/") if !part.is_empty()], "/")}.jsonl")
+        if !transcript.is_empty() { write_entries(file, transcript)? }
+        if about is .Some(metadata) { write_private(agent_metadata_file(file), std.bytes.of_str(json_without(metadata, "type").encode())) catch { e => fail file_failure(e) } }
+    }
+}
+
+/// Whether a file at this subpath stays below its folder. Subpaths come from the store, and may have
+/// been written on another system.
+priv fn is_safe_subpath(subpath: str) -> bool {
+    if subpath.is_empty() || subpath.starts_with("/") || subpath.starts_with("\\") || subpath.contains("\0") { return false }
+    if subpath.len() >= 2 && subpath.byte(1) == ':' { return false }
+    for part in subpath.replace("\\", "/").split("/") { if part == "." || part == ".." { return false } }
+    true
+}

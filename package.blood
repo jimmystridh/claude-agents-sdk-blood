@@ -1,0 +1,6 @@
+/// Runs Claude Code from Blood programs, ported from the official Claude Agent SDK for Python.
+Package {
+    name: "claude_agents"
+    version: "0.1.0"
+    deps: [Dep { name: "regex", source: .Blood }]
+}

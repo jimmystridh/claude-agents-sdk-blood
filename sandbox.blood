@@ -1,0 +1,316 @@
+namespace claude_agents
+
+/// Limits for the Bash commands Claude Code runs. Claude's own tools, such as Read and WebFetch,
+/// follow permission rules instead. Put `to_json()` of one in `Options.sandbox`.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SandboxSettings {
+    /// Off by default. macOS and Linux only.
+    @std.Json(omit_empty: true) pub enabled: Option<bool> = .None
+    /// Stops at startup when the sandbox can't start, instead of running without it.
+    @std.Json(omit_empty: true) pub fail_if_unavailable: Option<bool> = .None
+    /// On by default.
+    @std.Json(omit_empty: true) pub auto_allow_bash_if_sandboxed: Option<bool> = .None
+    /// Commands that run outside the sandbox, such as `docker`.
+    @std.Json(omit_empty: true) pub excluded_commands: Option<Vec<str>> = .None
+    /// `false` ignores `dangerouslyDisableSandbox`.
+    @std.Json(omit_empty: true) pub allow_unsandboxed_commands: Option<bool> = .None
+    @std.Json(omit_empty: true) pub network: Option<SandboxSettings.Network> = .None
+    @std.Json(omit_empty: true) pub filesystem: Option<SandboxSettings.Filesystem> = .None
+    @std.Json(omit_empty: true) pub credentials: Option<SandboxSettings.Credentials> = .None
+    /// Violations left unreported, though still blocked: part of a command (`*` for any) to parts of
+    /// the violation's text.
+    @std.Json(omit_empty: true) pub ignore_violations: Option<Map<str, Vec<str>>> = .None
+    /// A weaker sandbox for unprivileged Docker on Linux.
+    @std.Json(omit_empty: true) pub enable_weaker_nested_sandbox: Option<bool> = .None
+    /// Lets macOS commands reach trustd, which some tools need behind a proxy.
+    @std.Json(omit_empty: true) pub enable_weaker_network_isolation: Option<bool> = .None
+    /// Lets macOS commands start other applications, which run outside the sandbox.
+    @std.Json(omit_empty: true) pub allow_apple_events: Option<bool> = .None
+    @std.Json(omit_empty: true) pub ripgrep: Option<SandboxSettings.Ripgrep> = .None
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SandboxSettings.Network {
+    @std.Json(omit_empty: true) pub allowed_domains: Option<Vec<str>> = .None
+    /// These win over `allowed_domains`.
+    @std.Json(omit_empty: true) pub denied_domains: Option<Vec<str>> = .None
+    /// Refuses other hosts instead of asking.
+    @std.Json(omit_empty: true) pub strict_allowlist: Option<bool> = .None
+    @std.Json(omit_empty: true) pub allow_managed_domains_only: Option<bool> = .None
+    @std.Json(omit_empty: true) pub allow_unix_sockets: Option<Vec<str>> = .None
+    @std.Json(omit_empty: true) pub allow_all_unix_sockets: Option<bool> = .None
+    /// macOS only.
+    @std.Json(omit_empty: true) pub allow_local_binding: Option<bool> = .None
+    /// macOS only: XPC and Mach service names, which may end in a wildcard.
+    @std.Json(omit_empty: true) pub allow_mach_lookup: Option<Vec<str>> = .None
+    @std.Json(omit_empty: true) pub http_proxy_port: Option<u64> = .None
+    @std.Json(omit_empty: true) pub socks_proxy_port: Option<u64> = .None
+    /// Experimental: lets the sandbox's proxy read HTTPS requests.
+    @std.Json(omit_empty: true) pub tls_terminate: Option<SandboxSettings.TlsTerminate> = .None
+}
+
+/// The proxy's certificate; one is made for the session when both paths are left out.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SandboxSettings.TlsTerminate {
+    @std.Json(omit_empty: true) pub ca_cert_path: Option<str> = .None
+    @std.Json(omit_empty: true) pub ca_key_path: Option<str> = .None
+}
+
+/// Paths for sandboxed commands, on top of those from Read and Edit rules.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SandboxSettings.Filesystem {
+    @std.Json(omit_empty: true) pub allow_write: Option<Vec<str>> = .None
+    @std.Json(omit_empty: true) pub deny_write: Option<Vec<str>> = .None
+    @std.Json(omit_empty: true) pub deny_read: Option<Vec<str>> = .None
+    /// Paths inside `deny_read` that may be read after all.
+    @std.Json(omit_empty: true) pub allow_read: Option<Vec<str>> = .None
+    @std.Json(omit_empty: true) pub allow_managed_read_paths_only: Option<bool> = .None
+    /// Turns filesystem limits off and keeps the network ones.
+    @std.Json(omit_empty: true) pub disabled: Option<bool> = .None
+}
+
+/// Credentials to hide from sandboxed commands.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SandboxSettings.Credentials {
+    /// `standard` hides well-known stores such as `~/.ssh`; `none` doesn't. Needs Claude Code 2.1.341.
+    @std.Json(omit_empty: true) pub preset: Option<str> = .None
+    @std.Json(omit_empty: true) pub files: Option<Vec<SandboxSettings.CredentialFile>> = .None
+    @std.Json(omit_empty: true) pub env_vars: Option<Vec<SandboxSettings.CredentialVar>> = .None
+    /// Lets the real value go over plain HTTP.
+    @std.Json(omit_empty: true) pub allow_plaintext_inject: Option<bool> = .None
+    /// Masked variables that belong together, when they don't have AWS's standard names.
+    @std.Json(omit_empty: true) pub aws_pairs: Option<Vec<SandboxSettings.AwsPair>> = .None
+    @std.Json(omit_empty: true) pub sigv4: Option<SandboxSettings.Sigv4> = .None
+}
+
+/// A credential file or directory. All but `path` and `mode` are for mode `mask`.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SandboxSettings.CredentialFile {
+    pub path: str
+    /// `deny` blocks reads. `mask` shows a placeholder the proxy swaps for the real value on the way
+    /// out; on macOS and Windows it works like `deny`.
+    pub mode: str
+    /// A regex whose first group is each value to mask, instead of the whole file.
+    @std.Json(omit_empty: true) pub extract: Option<str> = .None
+    /// `warn`, `deny` or `error` when nothing matches.
+    @std.Json(omit_empty: true) pub on_extract_no_match: Option<str> = .None
+    /// `jwt`.
+    @std.Json(omit_empty: true) pub decode: Option<str> = .None
+    @std.Json(omit_empty: true) pub mask_claims: Option<Vec<str>> = .None
+    @std.Json(omit_empty: true) pub mask_duplicates: Option<bool> = .None
+    /// Where the real value may go.
+    @std.Json(omit_empty: true) pub inject_hosts: Option<Vec<str>> = .None
+}
+
+/// An environment variable to hide. All but `name` and `mode` are for mode `mask`.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SandboxSettings.CredentialVar {
+    pub name: str
+    /// `deny` unsets it; `mask` shows a placeholder.
+    pub mode: str
+    @std.Json(omit_empty: true) pub extract: Option<str> = .None
+    @std.Json(omit_empty: true) pub on_extract_no_match: Option<str> = .None
+    @std.Json(omit_empty: true) pub decode: Option<str> = .None
+    @std.Json(omit_empty: true) pub mask_claims: Option<Vec<str>> = .None
+    @std.Json(omit_empty: true) pub inject_hosts: Option<Vec<str>> = .None
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SandboxSettings.AwsPair {
+    pub access_key_id_var: str
+    pub secret_access_key_var: str
+    @std.Json(omit_empty: true) pub session_token_var: Option<str> = .None
+}
+
+/// AWS requests the proxy can't sign again: `deny` (the default) or `passthrough` for each kind.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SandboxSettings.Sigv4 {
+    @std.Json(omit_empty: true) pub streaming: Option<str> = .None
+    @std.Json(omit_empty: true) pub presigned: Option<str> = .None
+    @std.Json(omit_empty: true) pub sigv4a: Option<str> = .None
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SandboxSettings.Ripgrep {
+    pub command: str
+    @std.Json(omit_empty: true) pub args: Option<Vec<str>> = .None
+}
+
+pub fn SandboxSettings.to_json(s: SandboxSettings) -> std.json.Value {
+    std.json.Value.parse(std.json.encode(s)) ?? json_empty_object()
+}
+
+/// Lists the sandbox option adds to instead of replacing. Combining any other list, such as an
+/// allow-list, would permit more than the option chose.
+priv fn combines(path: str) -> bool {
+    match path {
+        "filesystem.denyRead" | "filesystem.denyWrite" | "network.deniedDomains" | "credentials.files" | "credentials.envVars" => true,
+        _ => false,
+    }
+}
+
+/// Objects the option replaces whole: half of one ripgrep command or key pair is no use to the other.
+priv fn replaced_whole(path: str) -> bool { path == "ripgrep" || path == "network.tlsTerminate" }
+
+/// `v` without `null` members and items, at any depth.
+priv fn without_nulls(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let out = std.json.object()
+            for i in 0..keys.len() {
+                if !values.get(i).is_null() { out.push(keys.get(i), without_nulls(values.get(i))) }
+            }
+            out.finish()
+        },
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() {
+                if !items.get(i).is_null() { out.push(without_nulls(items.get(i))) }
+            }
+            json_list(out)
+        },
+        _ => v.clone(),
+    }
+}
+
+/// `base` then `option`, each string once and everything else as it comes.
+priv fn combined_lists(base: std.json.Value, option: std.json.Value) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    let seen: Set<str> = Set.new()
+    for list in [base.clone(), option.clone()] {
+        for entry in json_items(list) {
+            if entry.as_str() is .Some(s) && !seen.insert(s.clone()) { continue }
+            out.push(entry.clone())
+        }
+    }
+    json_list(out)
+}
+
+/// The option over the settings' block: objects merge key by key, and other values replace.
+priv fn merge_sandbox_block(base: std.json.Value, option: std.json.Value, path: str) -> std.json.Value {
+    let merged = if base.is_object() { base.clone() } else { json_empty_object() }
+    for key in json_keys(option) {
+        let value = json_field(option, key) ?? .Null
+        let key_path = if path.is_empty() { key.clone() } else { "$path.$key" }
+        let existing = json_field(merged, key) ?? .Null
+        let next = if combines(key_path) && existing.is_array() && value.is_array() {
+            combined_lists(existing, value)
+        } else if existing.is_object() && value.is_object() && !replaced_whole(key_path) {
+            merge_sandbox_block(existing, value, key_path)
+        } else {
+            value.clone()
+        }
+        merged = json_with(merged, key, next)
+    }
+    merged
+}
+
+/// Combines the settings' `sandbox` block with `Options.sandbox`. The option wins, except that the
+/// lists that forbid something are joined. Settings that would undo a limit the option sets are
+/// dropped: `filesystem.disabled`, `allowRead` entries inside a path the option denies, and the
+/// proxy ports when the option limits domains. `home` is what `~` stands for.
+priv fn merge_sandbox(base: std.json.Value, sandbox: std.json.Value, home: str, flavor: std.path.PathFlavor) -> std.json.Value {
+    let option = without_nulls(sandbox)
+    let merged = merge_sandbox_block(base, option, "")
+    let filesystem = json_field(option, "filesystem")
+    let limits = filesystem ?? json_empty_object()
+    if json_field(merged, "filesystem") is .Some(fs) && fs.is_object() {
+        let kept = fs.clone()
+        if configures_filesystem(option) && json_field(limits, "disabled").is_none() && json_bool_field(fs, "disabled") == .Some(true) {
+            kept = json_without(kept, "disabled")
+        }
+        if json_field(limits, "allowRead").is_none() && json_field(limits, "denyRead") is .Some(deny) && deny.is_array()
+            && json_field(fs, "allowRead") is .Some(allow) && allow.is_array() {
+            let denied: Vec<str> = [comparable_path(p, home, flavor) for p in json_as_strs(deny) ?? []]
+            let left: Vec<std.json.Value> = []
+            for entry in json_items(allow) {
+                if entry.as_str() is .Some(p) && reopens_any(comparable_path(p, home, flavor), denied, flavor) { continue }
+                left.push(entry.clone())
+            }
+            kept = json_with(kept, "allowRead", json_list(left))
+        }
+        merged = json_with(merged, "filesystem", kept)
+    }
+    if json_field(option, "network") is .Some(network) && json_field(merged, "network") is .Some(net) && net.is_object() && limits_domains(network) {
+        let kept = net.clone()
+        for port in ["httpProxyPort", "socksProxyPort"] {
+            if json_field(network, port).is_none() { kept = json_without(kept, port) }
+        }
+        merged = json_with(merged, "network", kept)
+    }
+    merged
+}
+
+/// Masked files count: Claude Code denies reads of a path it can't mask.
+priv fn configures_filesystem(option: std.json.Value) -> bool {
+    let credentials = json_field(option, "credentials") ?? .Null
+    json_field(option, "filesystem").is_some()
+        || json_str_field(credentials, "preset") == .Some("standard")
+        || json_items(json_field(credentials, "files") ?? .Null).len() > 0
+}
+
+priv fn limits_domains(network: std.json.Value) -> bool {
+    json_field(network, "allowedDomains").is_some()
+        || json_items(json_field(network, "deniedDomains") ?? .Null).len() > 0
+        || json_bool_field(network, "strictAllowlist") == .Some(true)
+}
+
+/// A sandbox path made normal and lowercase, without `~` or a last `/**`.
+priv fn comparable_path(path: str, home: str, flavor: std.path.PathFlavor) -> str {
+    let p = path.trim()
+    if p == "~" || p.starts_with("~/") || p.starts_with("~\\") { p = "$home${p[1..p.len()]}" }
+    if p.ends_with("/**") || p.ends_with("\\**") { p = "${p[0..p.len() - 3]}/" }
+    let normal = std.path.normalize_in(flavor, p)
+    while normal.starts_with("//") { normal = normal[1..normal.len()].clone() }
+    lowered(normal)
+}
+
+priv fn lowered(s: str) -> str {
+    let out = ""
+    for c in s.chars() { out.push_char(std.text.lower_char(c)) }
+    out
+}
+
+/// Whether Claude Code would let `allowed` open one of the denied paths again: it is at or inside
+/// one, or its wildcard may match something there. A relative path counts, because Claude Code reads
+/// it from a temporary folder.
+priv fn reopens_any(allowed: str, denied: [str], flavor: std.path.PathFlavor) -> bool {
+    let folder = before_wildcard(allowed)
+    for d in denied {
+        if !is_rooted(allowed, flavor) || at_or_under(folder, d, flavor) || (folder != allowed && at_or_under(d, folder, flavor)) { return true }
+    }
+    false
+}
+
+priv fn is_rooted(path: str, flavor: std.path.PathFlavor) -> bool {
+    path.starts_with("/") || (flavor is .Windows && (path.contains(":/") || path.contains(":\\") || path.starts_with("\\")))
+}
+
+priv fn at_or_under(path: str, dir: str, flavor: std.path.PathFlavor) -> bool {
+    let p = std.path.normalize_in(flavor, path)
+    let d = std.path.normalize_in(flavor, dir)
+    p == d || std.path.is_under_in(flavor, p, d)
+}
+
+/// The part of `path` before its first component with a wildcard.
+priv fn before_wildcard(path: str) -> str {
+    let start: u64 = 0
+    for i in 0..path.len() {
+        match path.byte(i) {
+            '/' | '\\' => { start = i + 1 },
+            '*' | '?' | '[' => return path[0..start].clone(),
+            _ => {},
+        }
+    }
+    path.clone()
+}

@@ -1,0 +1,311 @@
+namespace claude_agents
+
+/// Tells the end of a turn from the end of the run, so standard input is closed only once the CLI
+/// needs no more answers.
+///
+/// A result ends one turn. Background agents keep running past it and wake the session for more
+/// turns, whose hooks, permission requests and tools need standard input. A CLI that reports its
+/// session state says `idle` when no turn is owed. For one that doesn't, the tasks seen to start
+/// and not to finish stand in.
+priv struct RunState {
+    /// Hooks, permission requests or tools of this program are in use, so the CLI may still ask.
+    serves_requests: bool
+    /// Keeps the frames the CLI sends only for the SDK, for `Client.receive_response`.
+    keeps_state_frames: bool
+    /// How long to wait between turns for a CLI that stays busy; 0 waits for ever.
+    ceiling_ms: u64
+    /// When that wait ends, while one is on.
+    ceiling_at: Option<u64> = .None
+    /// The CLI's latest state: `running`, `requires_action`, `idle`, or none if it sends none.
+    state: Option<str> = .None
+    /// Agents and workflows that started and haven't finished.
+    tasks: Set<str>
+    result_received: bool = false
+    /// A prompt was sent.
+    prompted: bool = false
+    /// No prompt was sent, and a run the CLI reported is waited for.
+    waits_without_prompt: bool = false
+    turn_open: bool = false
+    ended: bool = false
+    /// Input is closed or the CLI is gone, so the run can't open again.
+    closed: bool = false
+    /// The latest message, if it was an error result. The exit that follows one is expected.
+    last_error: Option<std.json.Value> = .None
+}
+
+priv const CEILING_VARIABLE: str = "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"
+priv const DEFAULT_CEILING_MS: u64 = 600_000
+/// The longest wait honored, about 24.8 days, as in the TypeScript SDK.
+priv const MAX_CEILING_MS: u64 = 2_147_483_647
+
+/// How long the run waits between turns, as the CLI will read it: 10 minutes unless
+/// `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS` is a plain number.
+priv fn run_end_ceiling_ms(options: Options, environment: Map<str, str>) -> u64 {
+    let text = options.env.lookup(CEILING_VARIABLE) ?? (environment.lookup(CEILING_VARIABLE) ?? "")
+    let digits = text.trim()
+    if digits.starts_with("+") { digits = digits[1..digits.len()].clone() }
+    let ms = std.num.parse_u64(digits) catch { std.Malformed { .. } => DEFAULT_CEILING_MS, std.Overflow { .. } => MAX_CEILING_MS }
+    std.num.min(ms, MAX_CEILING_MS)
+}
+
+pub fn RunState.new(serves_requests: bool, keeps_state_frames: bool, ceiling_ms: u64) -> RunState {
+    RunState { serves_requests, keeps_state_frames, ceiling_ms, tasks: Set.new() }
+}
+
+priv fn is_state_frame(m: std.json.Value) -> bool {
+    json_str_field(m, "type") == .Some("system") && json_str_field(m, "subtype") == .Some("session_state_changed")
+}
+
+/// A state frame the CLI sent only because the SDK asked for it. The caller never sees it.
+priv fn is_host_only_frame(m: std.json.Value) -> bool { is_state_frame(m) && json_bool_field(m, "sdk_host_only") == .Some(true) }
+
+priv fn is_main_thread_output(m: std.json.Value) -> bool {
+    let kind = json_str_field(m, "type") ?? ""
+    (kind == "assistant" || kind == "stream_event") && json_field(m, "parent_tool_use_id").is_none()
+}
+
+/// Whether `m` shows a turn of the main thread under way. `init` opens every turn.
+priv fn starts_main_turn(m: std.json.Value) -> bool {
+    if json_str_field(m, "type") == .Some("system") { json_str_field(m, "subtype") == .Some("init") } else { is_main_thread_output(m) }
+}
+
+/// Takes note of a message, and says whether the reader gets it.
+pub fn RunState.observe(mut r: RunState, m: std.json.Value, now: u64) -> bool {
+    let kind = json_str_field(m, "type") ?? ""
+    if kind == "system" {
+        let had_tasks = !r.tasks.is_empty()
+        r.track_task(m)
+        if had_tasks && r.tasks.is_empty() { r.restart_ceiling(now) }
+        if is_state_frame(m) {
+            r.on_state(json_str_field(m, "state"), now)
+            return !is_host_only_frame(m) || r.keeps_state_frames
+        }
+    }
+    if kind == "result" {
+        r.on_result(m, now)
+        return true
+    }
+    r.last_error = .None
+    if is_main_thread_output(m) {
+        r.turn_open = true
+        r.reopen()
+        r.ceiling_at = .None
+    }
+    true
+}
+
+priv fn RunState.on_result(mut r: RunState, m: std.json.Value, now: u64) {
+    r.result_received = true
+    r.turn_open = false
+    let quiet = r.state.is_none() || r.state == .Some("idle")
+    if quiet || !r.serves_requests { r.end_unless_busy() } else if r.state != .Some("requires_action") { r.start_ceiling(now) }
+    r.last_error = if json_bool_field(m, "is_error") == .Some(true) { .Some(m.clone()) } else { .None }
+}
+
+/// Follows the tasks whose end wakes the session. Shells and monitors may never end, so they
+/// don't count.
+priv fn RunState.track_task(mut r: RunState, m: std.json.Value) {
+    let .Some(id) = json_str_field(m, "task_id") else { return }
+    match json_str_field(m, "subtype") ?? "" {
+        "task_started" => {
+            let kind = json_str_field(m, "task_type") ?? ""
+            if kind == "local_agent" || kind == "local_workflow" { let _ = r.tasks.insert(id) }
+        },
+        "task_notification" => { let _ = r.tasks.remove(id) },
+        "task_updated" => {
+            let status = json_str_field(json_field(m, "patch") ?? .Null, "status") ?? ""
+            if is_terminal_task_status(status) { let _ = r.tasks.remove(id) }
+        },
+        _ => {},
+    }
+}
+
+priv fn RunState.on_state(mut r: RunState, state: Option<str>, now: u64) {
+    r.state = state.clone()
+    if state == .Some("idle") {
+        if r.result_received || r.waits_without_prompt { r.end_unless_busy() }
+        return
+    }
+    r.reopen()
+    if state == .Some("requires_action") { r.ceiling_at = .None } else { r.restart_ceiling(now) }
+}
+
+pub fn RunState.has_tasks(r: RunState) -> bool { !r.tasks.is_empty() }
+
+priv fn RunState.end_unless_busy(mut r: RunState) { if r.tasks.is_empty() { r.end() } }
+
+priv fn RunState.end(mut r: RunState) {
+    r.ceiling_at = .None
+    r.ended = true
+}
+
+/// Nothing can open the run again.
+pub fn RunState.close(mut r: RunState) {
+    r.closed = true
+    r.end()
+}
+
+priv fn RunState.reopen(mut r: RunState) { if !r.closed { r.ended = false } }
+
+/// A prompt is about to be written: it owes a run of its own, so an earlier one's end isn't its.
+pub fn RunState.on_prompt(mut r: RunState) {
+    r.prompted = true
+    r.reopen()
+    r.result_received = false
+    r.ceiling_at = .None
+}
+
+priv fn RunState.start_ceiling(mut r: RunState, now: u64) {
+    r.ceiling_at = .None
+    if r.ceiling_ms == 0 || r.ended || r.closed || r.turn_open || !r.serves_requests { return }
+    r.ceiling_at = .Some(now.saturating_add(r.ceiling_ms * 1_000_000))
+}
+
+/// Starts the wait over if the run is between turns and the CLI still reports work.
+priv fn RunState.restart_ceiling(mut r: RunState, now: u64) {
+    if r.result_received && r.state.is_some() && r.state != .Some("idle") && r.state != .Some("requires_action") { r.start_ceiling(now) }
+}
+
+/// Ends the run once the wait between turns is over, unless a background agent still runs: the wait
+/// starts over when that settles.
+pub fn RunState.tick(mut r: RunState, now: u64) {
+    if r.ceiling_at is .Some(at) && now >= at {
+        r.ceiling_at = .None
+        r.end_unless_busy()
+    }
+}
+
+/// Whether the CLI reports a run, such as a deferred tool call it runs again on a resume. Until it
+/// has sent a state, its answer to `initialize` decides.
+pub fn RunState.cli_is_busy(r: RunState, server_info: std.json.Value) -> bool {
+    let state = r.state.clone() ?? {
+        if json_bool_field(server_info, "resumes_deferred_tool") == .Some(true) { return true }
+        json_str_field(server_info, "session_state") ?? ""
+    }
+    state == "running" || state == "requires_action"
+}
+
+/// The error that ends the messages. A CLI that reported an error result then exits with a failure
+/// on purpose, so the result is the real cause.
+pub fn RunState.explain(r: RunState, e: Error) -> Error {
+    if e is .Process(p) && r.last_error is .Some(result) {
+        let message = "Claude Code returned an error result: ${error_result_text(result)}"
+        return .Result(ResultFailure.from_data(message, result, p.exit_code))
+    }
+    e.clone()
+}
+
+/// The most telling text of an error result: its errors, its result (where API failures put their
+/// prose), its subtype, or the HTTP status.
+priv fn error_result_text(m: std.json.Value) -> str {
+    let errors = result_errors(m)
+    if !errors.is_empty() { return std.text.join(errors, "; ") }
+    let result = (json_str_field(m, "result") ?? "").trim()
+    if !result.is_empty() { return result }
+    let subtype = json_str_field(m, "subtype") ?? ""
+    if !subtype.is_empty() && subtype != "success" { return subtype }
+    if json_field(m, "api_error_status") is .Some(status) { return "API error (HTTP ${status.encode()})" }
+    "unknown error"
+}
+
+/// Which prompts still wait for their answer. Only kept with `wait_for_background_agents`.
+priv struct PromptLedger {
+    /// Ids of prompts not yet answered, oldest first. One is marked done when the CLI is through
+    /// with it, and then leaves at the next result or idle, answered or not.
+    pending: Vec<PendingPrompt> = []
+    written: u64 = 0
+    written_at_last_answer: u64 = 0
+    /// Whether a result has named the prompts it answers. From then on only those names count.
+    results_name_prompts: bool = false
+    last_result_answered: bool = false
+    /// `interrupt` was called since the last result.
+    interrupted: bool = false
+    /// The state in the latest frame read, which is behind what the CLI has sent.
+    state: Option<str> = .None
+}
+
+@derive(Eq)
+priv struct PendingPrompt { id: str, done: bool }
+
+pub fn PromptLedger.new() -> PromptLedger { PromptLedger {} }
+
+pub fn PromptLedger.waiting(p: PromptLedger) -> u64 { p.pending.len() }
+
+pub fn PromptLedger.add(mut p: PromptLedger, id: str) {
+    p.pending.push(PendingPrompt { id: id.clone(), done: false })
+    p.written += 1
+}
+
+priv fn PromptLedger.answer(mut p: PromptLedger, id: str) -> bool {
+    for i in 0..p.pending.len() {
+        if p.pending[i].id == id {
+            let _ = p.pending.remove(i) ?? PendingPrompt { id: "", done: false }
+            return true
+        }
+    }
+    false
+}
+
+/// Whether a result ends a turn the caller's own prompt started, and not one the CLI started.
+priv fn is_prompted_result(m: std.json.Value) -> bool {
+    let kind = json_field(json_field(m, "origin") ?? .Null, "kind") ?? .Null
+    kind.is_null() || kind == json_str("human")
+}
+
+/// Prompts still queued in the CLI at this result; more than 0 means another result follows.
+priv fn queued_turn_count(m: std.json.Value) -> i64 { json_i64_field(m, "queued_turn_count") ?? 0 }
+
+/// Takes note of a message as the caller reads it.
+pub fn PromptLedger.read(mut p: PromptLedger, m: std.json.Value) {
+    if is_state_frame(m) {
+        p.state = json_str_field(m, "state")
+        if p.state != .Some("idle") { return }
+        p.drop_done()
+        if !p.results_name_prompts && p.written == p.written_at_last_answer { p.pending.clear() }
+        return
+    }
+    match json_str_field(m, "type") ?? "" {
+        "result" => {
+            p.interrupted = false
+            p.account(m)
+        },
+        "command_lifecycle" => p.note_done(m),
+        _ => {},
+    }
+}
+
+priv fn PromptLedger.account(mut p: PromptLedger, m: std.json.Value) {
+    let named = named_prompts(m)
+    let answered = false
+    if named is .Some(ids) {
+        p.results_name_prompts = true
+        for id in ids { if p.answer(id) { answered = true } }
+    } else if !p.results_name_prompts {
+        // Older CLIs name no prompts: count one for each result of a prompt.
+        answered = is_prompted_result(m)
+        if answered && !p.pending.is_empty() { let _ = p.pending.remove(0) ?? PendingPrompt { id: "", done: false } }
+    }
+    p.last_result_answered = answered
+    if answered { p.written_at_last_answer = p.written }
+    p.drop_done()
+}
+
+/// The prompts a result says it answers: those a turn merged, or the only one.
+priv fn named_prompts(m: std.json.Value) -> Option<Vec<str>> {
+    if json_field(m, "user_message_uuids") is .Some(listed) && listed.is_array() {
+        return .Some([(id.as_str() ?? "").clone() for id in json_items(listed) if id.is_str()])
+    }
+    if json_str_field(m, "user_message_uuid") is .Some(id) { .Some([id.clone()]) } else { .None }
+}
+
+/// A prompt the CLI dropped, such as one a hook blocked, is never named by a result.
+priv fn PromptLedger.note_done(mut p: PromptLedger, m: std.json.Value) {
+    let state = json_str_field(m, "state") ?? ""
+    if state != "completed" && state != "cancelled" && state != "discarded" { return }
+    let id = json_str_field(m, "command_uuid") ?? ""
+    for i in 0..p.pending.len() { if p.pending[i].id == id { p.pending[i].done = true } }
+}
+
+priv fn PromptLedger.drop_done(mut p: PromptLedger) {
+    p.pending = [q.clone() for q in p.pending if !q.done]
+}

@@ -1,0 +1,72 @@
+namespace claude_agents
+
+/// Where a session's transcript lives in a `SessionStore`. The main transcript has no `subpath`; a
+/// subagent's is its path below the session directory, without `.jsonl`.
+@derive(Eq, Hash, Show)
+pub struct SessionKey {
+    pub project_key: str
+    pub session_id: str
+    pub subpath: Option<str> = .None
+}
+
+pub fn SessionKey.to_json(k: SessionKey) -> std.json.Value {
+    let out = std.json.object()
+    out.push("project_key", json_str(k.project_key))
+    out.push("session_id", json_str(k.session_id))
+    push_str_if(mut out, "subpath", k.subpath)
+    out.finish()
+}
+
+pub fn SessionKey.from_json(v: std.json.Value) -> Option<SessionKey> {
+    .Some(SessionKey {
+        project_key: json_str_field(v, "project_key")?,
+        session_id: json_str_field(v, "session_id")?,
+        subpath: json_str_field(v, "subpath"),
+    })
+}
+
+/// What a session is called and where it belongs, without its messages. Upstream's `SDKSessionInfo`.
+@derive(Eq, Show)
+pub struct SessionInfo {
+    pub session_id: str
+    /// The title to show: the custom title, else the generated one, else the first prompt.
+    pub summary: str
+    /// Milliseconds since 1970, as is `created_at`.
+    pub last_modified: i64
+    /// The size of the transcript in bytes. Only for sessions on disk.
+    pub file_size: Option<u64> = .None
+    /// The title a person gave the session, or else the one Claude made.
+    pub custom_title: Option<str> = .None
+    pub first_prompt: Option<str> = .None
+    /// The branch at the end of the session.
+    pub git_branch: Option<str> = .None
+    pub cwd: Option<str> = .None
+    pub tag: Option<str> = .None
+    pub created_at: Option<i64> = .None
+}
+
+/// A message in the transcript of a session that is over.
+@derive(Eq)
+pub struct SessionMessage {
+    pub kind: SessionMessage.Kind
+    pub uuid: str
+    pub session_id: str
+    /// The message as the Anthropic API has it, with `role` and `content`.
+    pub message: std.json.Value
+    /// For a subagent's messages, the `tool_use` block that started the subagent.
+    pub parent_tool_use_id: Option<str> = .None
+    /// For a subagent's messages, the subagent that started it, if one did.
+    pub parent_agent_id: Option<str> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum SessionMessage.Kind { User, Assistant }
+
+/// A session in a store, and when it last changed in milliseconds since 1970.
+@derive(Eq, Show)
+pub struct StoredSession { pub session_id: str, pub modified: i64 }
+
+/// What a store keeps about a session so that a list needs no transcripts. `fold_session_summary`
+/// makes `data`; keep it as it is, and set `modified` to the time the store has for the session.
+@derive(Eq)
+pub struct SessionSummary { pub session_id: str, pub modified: i64, pub data: std.json.Value }

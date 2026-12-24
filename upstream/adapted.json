@@ -1,0 +1,6 @@
+{
+  "close_cancellation: test_cancel_during_the_last_store_write": "Nobody else can close a client that is in use, so the task that uses it is cancelled while the store writes. The write still finishes, and what the CLI had already sent is saved too.",
+  "session_resume: test_overflow_float_in_settings_falls_back_to_original_bytes": "Python's JSON turns 1e999 into Infinity, so the original gives up and leaves the plugins in. Blood keeps the number as written: the plugins are dropped and the file stays valid JSON.",
+  "tool_callbacks: test_failed_hook_sends_error_response": "Three of the four cases, a hook that returns None, text or a list, can't be written: a hook returns a HookOutput or fails with a CallbackError.",
+  "tool_callbacks: test_hook_execution": "The hook of the original answers with a made-up field, `processed`. HookOutput has no such field, so the answer checked is a systemMessage."
+}

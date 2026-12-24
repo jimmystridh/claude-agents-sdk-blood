@@ -1,0 +1,5 @@
+/// Programs that use `claude_agents`.
+Package {
+    name: "examples"
+    deps: [Dep { name: "claude_agents", source: .Path { path: ".." }, caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler] }]
+}

@@ -1,0 +1,106 @@
+namespace claude_agents
+
+/// An MCP server whose tools run in this program.
+@derive(Eq)
+pub struct SdkMcpServer {
+    pub name: str
+    pub version: str = "1.0.0"
+    pub tools: Vec<SdkMcpTool> = []
+}
+
+/// A tool as Claude sees it. `Callbacks.call_tool` runs it.
+@derive(Eq)
+pub struct SdkMcpTool {
+    pub name: str
+    pub description: str
+    /// The JSON Schema its arguments must match.
+    pub input_schema: std.json.Value
+    pub annotations: Option<ToolAnnotations> = .None
+}
+
+/// Hints about what a tool does.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ToolAnnotations {
+    @std.Json(omit_empty: true) pub title: Option<str> = .None
+    @std.Json(omit_empty: true) pub read_only_hint: Option<bool> = .None
+    @std.Json(omit_empty: true) pub destructive_hint: Option<bool> = .None
+    @std.Json(omit_empty: true) pub idempotent_hint: Option<bool> = .None
+    @std.Json(omit_empty: true) pub open_world_hint: Option<bool> = .None
+    /// How many characters of the result Claude Code keeps inline before it saves it to a file.
+    @std.Json(omit_empty: true) pub max_result_size_chars: Option<i64> = .None
+}
+
+/// What a tool returned.
+@derive(Eq)
+pub struct ToolOutput {
+    pub content: Vec<ToolContent> = []
+    pub is_error: bool = false
+}
+
+@derive(Eq)
+pub enum ToolContent {
+    Text(str)
+    /// `data` is base64.
+    Image { data: str, mime_type: str }
+    /// Sent as text, which is what the CLI shows.
+    ResourceLink { name: Option<str> = .None, uri: Option<str> = .None, description: Option<str> = .None }
+    /// Sent as its text. A resource without text is dropped with a warning.
+    Resource { uri: str, text: Option<str> = .None }
+}
+
+pub fn ToolOutput.text(text: str) -> ToolOutput { ToolOutput { content: [.Text(text.clone())] } }
+
+pub fn ToolOutput.error(text: str) -> ToolOutput { ToolOutput { content: [.Text(text.clone())], is_error: true } }
+
+/// How an MCP server of the session is doing.
+@derive(Eq)
+pub struct McpServerStatus {
+    pub name: str
+    /// `connected`, `failed`, `needs-auth`, `pending` or `disabled`.
+    pub status: str
+    /// Known once it is connected.
+    pub server_info: Option<McpServerStatus.Info> = .None
+    pub error: Option<str> = .None
+    /// The configuration as the CLI holds it, including kinds only the CLI can make, such as
+    /// `claudeai-proxy`.
+    pub config: Option<std.json.Value> = .None
+    /// Where the configuration comes from, such as `project`, `user`, `local` or `managed`.
+    pub scope: Option<str> = .None
+    pub tools: Option<Vec<McpServerStatus.Tool>> = .None
+}
+
+@derive(Eq)
+pub struct McpServerStatus.Info { pub name: str, pub version: str }
+
+@derive(Eq)
+pub struct McpServerStatus.Tool {
+    pub name: str
+    pub description: Option<str> = .None
+    pub read_only: Option<bool> = .None
+    pub destructive: Option<bool> = .None
+    pub open_world: Option<bool> = .None
+}
+
+pub fn McpServerStatus.from_json(v: std.json.Value) -> McpServerStatus {
+    McpServerStatus {
+        name: text_at(v, "name"),
+        status: text_at(v, "status"),
+        server_info: json_field(v, "serverInfo").map({ move i => McpServerStatus.Info { name: text_at(i, "name"), version: text_at(i, "version") } }),
+        error: json_str_field(v, "error"),
+        config: json_field(v, "config"),
+        scope: json_str_field(v, "scope"),
+        tools: json_field(v, "tools").map({ move tools => [mcp_tool_status(t) for t in json_items(tools)] }),
+    }
+}
+
+priv fn mcp_tool_status(v: std.json.Value) -> McpServerStatus.Tool {
+    let hints = json_field(v, "annotations") ?? .Null
+    McpServerStatus.Tool {
+        name: text_at(v, "name"),
+        description: json_str_field(v, "description"),
+        read_only: json_bool_field(hints, "readOnly"),
+        destructive: json_bool_field(hints, "destructive"),
+        open_world: json_bool_field(hints, "openWorld"),
+    }
+}
