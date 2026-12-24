@@ -8,6 +8,7 @@ conversations, tools and hooks in your own process, and stored sessions. This is
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
+blood pkg fetch
 blood test
 blood check && blood lint
 ```
