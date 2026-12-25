@@ -237,9 +237,9 @@ test "transport: test_otel_no_active_span_preserves_inherited_env" {
 }
 
 test "transport: test_otel_propagator_error_does_not_break_connect" {
-    let broken = std.log.SpanContext { trace_id: std.log.TraceId.zero(), span_id: std.log.SpanId.zero(), flags: 1 }
+    let broken = std.log.parse_traceparent("00-00000000000000000000000000000000-0000000000000000-01")
     provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
-        assert !passed_environment(Options { trace: .Some(broken) }, Map.new())?.contains("TRACEPARENT")
+        assert !passed_environment(Options { trace: broken }, Map.new())?.contains("TRACEPARENT")
     }
 }
 

@@ -242,9 +242,9 @@ priv fn cli_environment(options: Options, inherited: Map<str, str>) -> Map<str, 
     // An app label from an outer session names that session's app.
     let _ = env.shift_remove("CLAUDE_AGENT_SDK_DERIVED_CLIENT_APP")
     if options.client_app is .Some(app) { env.insert("CLAUDE_AGENT_SDK_CLIENT_APP", app.clone()) }
-    if options.trace is .Some(span) && span.to_traceparent() is .Some(parent) {
+    if options.trace is .Some(span) {
         if !options.env.contains("TRACESTATE") { let _ = env.shift_remove("TRACESTATE") }
-        if !options.env.contains("TRACEPARENT") { env.insert("TRACEPARENT", parent) }
+        if !options.env.contains("TRACEPARENT") { env.insert("TRACEPARENT", span.to_traceparent()) }
     }
     if !reads_session_state_chosen(env) { env.insert("CLAUDE_CODE_SDK_READS_SESSION_STATE", "1") }
     if options.enable_file_checkpointing { env.insert("CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING", "true") }
