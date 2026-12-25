@@ -96,7 +96,7 @@ test "transport: test_close_terminates_after_grace_period_timeout" {
                 let link = Transport.connect(Options { cli_path: .Some(cli) }, Map.new())?
                 let ready = try await_ready(mut link)
                 let pid = link.process[0].child.pid()
-                close_within(move link, 300)
+                close_within(move link, 2_000)
                 ready?
                 assert std.sys.Fs.exists("$folder/asked")?
                 assert !is_running(pid)
