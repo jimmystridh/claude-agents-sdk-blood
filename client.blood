@@ -68,7 +68,7 @@ pub fn with_client<R: ?Discard>(options: Options, body: |mut Client| -> R from {
         defer join_worker(move worker)
         defer hang_up(desk)
         let client = connect(options, environment, options.wait_for_background_agents, desk)?
-        defer Client.close(move client)
+        defer close_client(move client)
         body(mut client)?
     }
 }
@@ -95,7 +95,7 @@ pub fn query<R: ?Discard>(prompt: str, options: Options, body: |mut Client| -> R
         defer join_worker(move worker)
         defer hang_up(desk)
         let client = connect(options, environment, false, desk)?
-        defer Client.close(move client)
+        defer close_client(move client)
         client.send(user_message(prompt, ""))?
         client.end_input()
         body(mut client)?
@@ -116,7 +116,7 @@ pub fn query_messages<R: ?Discard>(messages: Vec<std.json.Value>, options: Optio
         defer join_worker(move worker)
         defer hang_up(desk)
         let client = connect(options, environment, false, desk)?
-        defer Client.close(move client)
+        defer close_client(move client)
         for message in messages { client.send(message)? }
         client.end_input()
         body(mut client)?
@@ -141,7 +141,7 @@ priv fn connect(options: Options, environment: Map<str, str>, counts_prompts: bo
     let client = Client.new(configured, environment, counts_prompts, Transport.connect(configured, environment)?, desk)
     let opened = try client.initialize(configured, environment)
     if opened is .Err(e) {
-        Client.close(move client)
+        close_client(move client)
         fail e.clone()
     }
     client
@@ -191,7 +191,7 @@ priv fn Client.initialize(mut c: Client, options: Options, environment: Map<str,
     c.info = info
 }
 
-priv fn Client.close(move c: Client) needs { Transport, SessionStore, std.Log, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+priv fn close_client(move c: Client) needs { Transport, SessionStore, std.Log, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     c.finish_mirror()
     let Client { link, desk, active, .. } = move c
     for a in move active {
@@ -341,7 +341,10 @@ priv fn Client.take_in(mut c: Client, m: std.json.Value) needs { Transport, std.
     }
 }
 
-priv fn Client.mirror_frame(mut c: Client, m: std.json.Value) { if c.mirror.on && MirrorQueue.add(mut c.mirror.queue, json_str_field(m, "filePath") ?? "", json_items(json_field(m, "entries") ?? .Null)) { c.send_batch() } }
+priv fn Client.mirror_frame(mut c: Client, m: std.json.Value) { if c.mirror.on && c.queue_frame(m) { c.send_batch() } }
+
+/// Adds a frame to those that wait, and tells whether they can't wait any longer.
+priv fn Client.queue_frame(mut c: Client, m: std.json.Value) -> bool { MirrorQueue.add(mut c.mirror.queue, json_str_field(m, "filePath") ?? "", json_items(json_field(m, "entries") ?? .Null)) }
 
 /// Lets the desk write what waits for the store.
 priv fn Client.send_batch(mut c: Client) {
@@ -378,9 +381,16 @@ priv fn Client.finish_mirror(mut c: Client) needs { Transport, SessionStore, std
     let until = std.sys.Clock.now().saturating_add(LAST_LOOK_NS)
     while !c.ended && std.sys.Clock.now() < until {
         let received = try Transport.receive(mut c.link, 0)
-        if received is .Ok(.Message(m)) { if json_str_field(m, "type") == .Some("transcript_mirror") { c.mirror_frame(m) } } else { break }
+        if received is .Ok(.Message(m)) { if json_str_field(m, "type") == .Some("transcript_mirror") { let _ = c.queue_frame(m) } } else { break }
+    }
+    // After a cancellation the task at the desk is gone, and nobody else would write these.
+    let unstarted: Vec<MirrorFrame> = []
+    while take_back_batch(c.desk) is .Some(batch) {
+        c.mirror.outstanding -= 1
+        unstarted.append_cloned(batch.frames)
     }
     while c.mirror.outstanding > 0 { c.take_reports(CALLBACK_POLL_NS) }
+    c.mirror.queue.returned.append_cloned(unstarted)
     let _ = write_batch(MirrorBatch { projects: c.mirror.projects.clone(), frames: MirrorQueue.take(mut c.mirror.queue) })
 }
 

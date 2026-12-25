@@ -49,7 +49,7 @@ Everything the Python package exports except `HookContext`, which holds only a f
 | Adapted (`upstream/adapted.json`) | 4 |
 | Not ported (`upstream/not_ported.json`) | 322 |
 
-The port has 23 tests of its own.
+The port has 24 tests of its own.
 
 | Not ported because | Tests |
 |---|---|

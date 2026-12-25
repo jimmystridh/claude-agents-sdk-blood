@@ -438,6 +438,21 @@ test "close_cancellation: test_cancel_during_the_last_store_write" {
     } } }
 }
 
+test "closing saves the batches that nobody began to write" {
+    provide { MirrorHost, SessionStore.Memory } { provide { std.sys.Clock.Test } {
+        provide { ScriptedCli([mirrors_numbers(1, 1), .Say(ASSISTANT.clone()), mirrors_numbers(2, 2)], answer_text("{}")) } {
+            // No task works at this desk, as after a cancellation.
+            let desk = open_desk()
+            defer release_desk(move desk)
+            let client = connect(mirrored(.Eager), Map.new(), false, desk)?
+            let first = try client.receive()
+            close_client(move client)
+            assert first.is_ok()
+            assert [json_i64_field(e, "n") ?? 0 for e in SessionStore.load(plain_key())? ?? []] == [1, 2]
+        }
+    } }
+}
+
 test "an append that a cancellation stopped is done again" {
     provide { MirrorHost, SessionStore.Memory } { provide { std.sys.Clock.Test } { provide { TroubledStore(StoreTrouble { hangs: 1 }) } {
         let steps: Vec<Step> = [mirrors_numbers(1, 1), .AwaitNote("append 1 begins"), .Say(ASSISTANT.clone()), mirrors_numbers(2, 2)]

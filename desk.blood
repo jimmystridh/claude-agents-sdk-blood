@@ -94,6 +94,9 @@ priv fn take_answer(desk: std.sync.Shared<Desk>, wait_ns: u64) -> Option<Answer>
 
 priv fn post_batch(desk: std.sync.Shared<Desk>, batch: MirrorBatch) { desk.with { d => { let _ = d.batches.try_send(batch.clone()) } } }
 
+/// The oldest batch that no task has begun to write.
+priv fn take_back_batch(desk: std.sync.Shared<Desk>) -> Option<MirrorBatch> { desk.with { d => d.batches.try_recv().ok() } }
+
 /// What came of the oldest batch, waiting at most `wait_ns`.
 priv fn take_report(desk: std.sync.Shared<Desk>, wait_ns: u64) -> Option<MirrorReport> {
     desk.with { d => if wait_ns == 0 { d.reports.try_recv().ok() } else { d.reports.recv_timeout(wait_ns).ok() } }
