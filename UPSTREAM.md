@@ -82,7 +82,7 @@ The port has 24 tests of its own.
 
 ## Problems found in Blood 0.0.19
 
-The port was written with 0.0.19 and now uses 0.0.23. Unless it says so, a point was not checked again.
+The port was written with 0.0.19 and now uses 0.0.24. Unless it says so, a point was not checked again.
 
 Worked around in the port:
 

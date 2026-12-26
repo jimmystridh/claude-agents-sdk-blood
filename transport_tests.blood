@@ -203,7 +203,7 @@ priv const OUTER_SPAN: str = "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbb
 
 test "transport: test_otel_trace_context_propagated_to_subprocess" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
-        let env = passed_environment(Options { trace: std.log.parse_traceparent(ACTIVE_SPAN), env: str_map([("TRACESTATE", "vendor=value")]) }, Map.new())?
+        let env = passed_environment(Options { trace: std.log.SpanContext.parse_traceparent(ACTIVE_SPAN), env: str_map([("TRACESTATE", "vendor=value")]) }, Map.new())?
         assert env.lookup("TRACEPARENT") == .Some(ACTIVE_SPAN.clone())
         assert env.lookup("TRACESTATE") == .Some("vendor=value")
     }
@@ -211,7 +211,7 @@ test "transport: test_otel_trace_context_propagated_to_subprocess" {
 
 test "transport: test_otel_trace_context_does_not_override_user_env" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
-        let env = passed_environment(Options { trace: std.log.parse_traceparent(ACTIVE_SPAN), env: str_map([("TRACEPARENT", "custom")]) }, Map.new())?
+        let env = passed_environment(Options { trace: std.log.SpanContext.parse_traceparent(ACTIVE_SPAN), env: str_map([("TRACEPARENT", "custom")]) }, Map.new())?
         assert env.lookup("TRACEPARENT") == .Some("custom")
     }
 }
@@ -222,7 +222,7 @@ test "transport: test_otel_trace_context_noop_without_opentelemetry" {
 
 test "transport: test_otel_trace_context_overwrites_inherited_env" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
-        let env = passed_environment(Options { trace: std.log.parse_traceparent(ACTIVE_SPAN) }, str_map([("TRACEPARENT", OUTER_SPAN.clone()), ("TRACESTATE", "vendor=stale")]))?
+        let env = passed_environment(Options { trace: std.log.SpanContext.parse_traceparent(ACTIVE_SPAN) }, str_map([("TRACEPARENT", OUTER_SPAN.clone()), ("TRACESTATE", "vendor=stale")]))?
         assert env.lookup("TRACEPARENT") == .Some(ACTIVE_SPAN.clone())
         assert !env.contains("TRACESTATE")
     }
@@ -237,7 +237,7 @@ test "transport: test_otel_no_active_span_preserves_inherited_env" {
 }
 
 test "transport: test_otel_propagator_error_does_not_break_connect" {
-    let broken = std.log.parse_traceparent("00-00000000000000000000000000000000-0000000000000000-01")
+    let broken = std.log.SpanContext.parse_traceparent("00-00000000000000000000000000000000-0000000000000000-01")
     provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
         assert !passed_environment(Options { trace: broken }, Map.new())?.contains("TRACEPARENT")
     }

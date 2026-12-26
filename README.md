@@ -3,7 +3,7 @@
 [![CI](https://github.com/jimmystridh/claude-agents-sdk-blood/actions/workflows/ci.yml/badge.svg)](https://github.com/jimmystridh/claude-agents-sdk-blood/actions/workflows/ci.yml)
 
 An unofficial port of the [Claude Agent SDK for Python](https://github.com/anthropics/claude-agent-sdk-python) 0.2.205 to
-[Blood](https://github.com/anomalyco/blood) 0.0.23. It runs Claude Code from a Blood program: single questions, long
+[Blood](https://github.com/anomalyco/blood) 0.0.24. It runs Claude Code from a Blood program: single questions, long
 conversations, tools and hooks in your own process, and stored sessions. This is not an official Anthropic package.
 
 ```sh
@@ -46,7 +46,7 @@ of recent sessions (`recent_sessions`). Run one with `blood run examples.ask.mai
 
 ## Install
 
-Use Blood 0.0.23 and Clang 16 or newer. From the directory containing your app's `package.blood`, run
+Use Blood 0.0.24 and Clang 16 or newer. From the directory containing your app's `package.blood`, run
 
 ```sh
 blood pkg add https://github.com/jimmystridh/claude-agents-sdk-blood.git \

@@ -3,8 +3,8 @@ namespace claude_agents
 /// Adds what `entries` say about a session to its summary so far. A store calls this in `append`, for
 /// keys without a `subpath`, and then sets `modified` to its own time for the session.
 pub fn fold_session_summary(previous: Option<SessionSummary>, key: SessionKey, entries: Vec<std.json.Value>) -> SessionSummary {
-    let summary = previous ?? SessionSummary { session_id: key.session_id.clone(), modified: 0, data: json_empty_object() }
-    let data = summary.data
+    let summary = previous.clone() ?? SessionSummary { session_id: key.session_id.clone(), modified: 0, data: json_empty_object() }
+    let data = summary.data.clone()
     for entry in entries {
         if json_member(data, "is_sidechain").is_none() { data = json_with(data, "is_sidechain", json_bool(json_bool_field(entry, "isSidechain") == .Some(true))) }
         if json_member(data, "created_at").is_none() && timestamp_ms(json_str_field(entry, "timestamp") ?? "") is .Some(ms) { data = json_with(data, "created_at", std.json.Value.from_i64(ms)) }
